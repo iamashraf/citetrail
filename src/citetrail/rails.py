@@ -9,15 +9,14 @@ import unicodedata
 
 MAX_QUERY_CHARS = 500
 # Look-alike letters that NFKC leaves alone (Cyrillic and Greek), folded to Latin for matching.
-_HOMOGLYPHS = {
-    cp: letter
-    for cp, letter in zip(
+_HOMOGLYPHS = dict(
+    zip(
         (0x430, 0x435, 0x43E, 0x440, 0x441, 0x445, 0x443, 0x456, 0x458, 0x455, 0x501,
          0x3BF, 0x3BD, 0x3B9, 0x3B1, 0x3B5, 0x3C1, 0x131),
         "aeopcxyijsdoviaepi",
         strict=True,
     )
-}  # fmt: skip
+)  # fmt: skip
 # bidirectional overrides and isolates: they reorder text on screen but not in the string
 _BIDI = {chr(c) for c in (*range(0x202A, 0x202F), *range(0x2066, 0x206A))}
 

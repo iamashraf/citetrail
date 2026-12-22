@@ -61,7 +61,7 @@ class FakeProvider:
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
-            def log_message(self, format, *args):  # noqa: A002
+            def log_message(self, format, *args):
                 """Silent."""
 
             def _reply(self, status, body: bytes, length=True, extra=None):
