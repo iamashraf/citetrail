@@ -1,6 +1,8 @@
 """The OKF knowledge backend: a model walks the index and links, then code checks its answer."""
 
 import copy
+import logging
+import threading
 import time
 from datetime import date
 from pathlib import Path
@@ -12,13 +14,21 @@ from citetrail.agent import Agent
 from citetrail.bundle import Bundle
 from citetrail.contract import REFUSAL, Answer, Tier
 from citetrail.embeddings import Embedder
-from citetrail.llm import LLMClient, OllamaClient, OllamaEmbedder
+from citetrail.llm import (
+    WARM_TIMEOUT,
+    EmbeddingUnavailable,
+    LLMClient,
+    OllamaClient,
+    OllamaEmbedder,
+    keep_alive,
+)
 from citetrail.prompts import MAX_QUESTION, MODES, TIER_LABELS
 from citetrail.reader import Reader
 from citetrail.retrieve import Retriever
 from citetrail.retrieve_first import retrieve_first
 from citetrail.support import Query, period
 
+log = logging.getLogger(__name__)
 WARM_WAIT = 60.0  # seconds a start waits for the search index; after that BM25 serves meanwhile
 
 
@@ -45,6 +55,26 @@ class OKFBackend:
         self.today = today
         self.mode = mode
         self.k = k
+        self.embedder = embedder if mode == "retrieve_first" else None
+
+    def warm(self) -> None:
+        """Load the models now so the first request is not a cold start. Never raises.
+
+        The embedding model loads in parallel: a query embeds with a 1.5 s limit, so it must
+        not queue behind the chat model's long cold load.
+        """
+        embed = threading.Thread(target=self._warm_embedder, daemon=True)
+        embed.start()
+        # the LLMClient protocol has no warm(): fakes and other clients simply skip it
+        getattr(self.llm, "warm", lambda: None)()
+        embed.join()
+
+    def _warm_embedder(self) -> None:
+        if self.embedder is not None:
+            try:
+                self.embedder.embed(["warm"], WARM_TIMEOUT)
+            except EmbeddingUnavailable as err:
+                log.warning("embedding warm-up failed: %s", err)
 
     def with_bundle(self, bundle: Bundle) -> OKFBackend:
         """The same backend over a new bundle (a write swapped it): its search index follows."""
@@ -110,7 +140,9 @@ class OKFBackend:
 
 
 def load_config(path: Path) -> dict:
-    return yaml.safe_load(path.read_text())
+    cfg = yaml.safe_load(path.read_text()) or {}
+    cfg["keep_alive"] = keep_alive(cfg.get("keep_alive"))
+    return cfg
 
 
 def load_backend(path: Path = Path("config.yaml")) -> OKFBackend:
@@ -119,12 +151,12 @@ def load_backend(path: Path = Path("config.yaml")) -> OKFBackend:
     if cfg.get("backend") != "okf":
         raise ValueError(f"unknown backend: {cfg.get('backend')}")
     telemetry.setup()
-    llm = OllamaClient(cfg["model"], cfg["base_url"], cfg["num_ctx"])
+    llm = OllamaClient(cfg["model"], cfg["base_url"], cfg["num_ctx"], keep_alive=cfg["keep_alive"])
     root = path.parent / cfg["bundle"]
     mode = cfg.get("mode", "agent")
     embedder = None
     if mode == "retrieve_first" and cfg.get("embed_model"):
-        embedder = OllamaEmbedder(cfg["embed_model"], cfg["base_url"])
+        embedder = OllamaEmbedder(cfg["embed_model"], cfg["base_url"], keep_alive=cfg["keep_alive"])
     backend = OKFBackend(
         Bundle(root),
         llm,

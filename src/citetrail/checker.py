@@ -81,7 +81,7 @@ def replay(report: Path, out: Path, config: Path = Path("config.yaml")) -> None:
     cfg = load_config(config)
     bundle = Bundle(config.parent / cfg["bundle"])
     by_stem = {Path(p).stem: c for p, c in bundle.concepts.items()}
-    llm = OllamaClient(cfg["model"], cfg["base_url"], cfg["num_ctx"])
+    llm = OllamaClient(cfg["model"], cfg["base_url"], cfg["num_ctx"], keep_alive=cfg["keep_alive"])
     today = cfg.get("today") or date.today()
     rows = [r for r in json.loads(report.read_text()) if r["outcome"] not in ("declined", "error")]
     done = []

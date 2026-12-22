@@ -3,6 +3,7 @@
 import json
 import os
 import ssl
+import threading
 from pathlib import Path
 from typing import Annotated, NoReturn
 
@@ -133,6 +134,7 @@ def serve(
         refuse(str(err))
     scheme = "https" if context else "http"
     typer.echo(f"{scheme}://{host}:{server.server_address[1]}")
+    threading.Thread(target=backend.warm, daemon=True).start()  # the port is already open
     server.serve_forever()
 
 
@@ -149,7 +151,12 @@ def eval_cmd(
     backend, cfg = load_backend(config), load_config(config)
     judge_llm = None
     if judge:
-        judge_llm = OllamaClient(judge_model or cfg["model"], cfg["base_url"], cfg["num_ctx"])
+        judge_llm = OllamaClient(
+            judge_model or cfg["model"],
+            cfg["base_url"],
+            cfg["num_ctx"],
+            keep_alive=cfg["keep_alive"],
+        )
     rows = []
     todo = evaluation.load_questions(questions)[: limit or None]
     out.parent.mkdir(parents=True, exist_ok=True)

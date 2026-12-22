@@ -65,6 +65,14 @@ Search ranks sections by meaning with an Ollama embedding model (`embed_model`, 
 
 The vectors live in `bundle.embeddings.json` beside the bundle, keyed by a hash of the text they came from (it also records `index_version`). A restart reads the file. An ingest write embeds only the sections that changed. The file holds vectors and hashes, not document text, but vectors can be partly inverted: protect it like the bundle (it is written mode 0600). Delete it to force a rebuild. Leave `embed_model` out of the config to use BM25 only.
 
+### Model warm-up
+
+`citetrail serve` opens its port at once, then loads the chat model and the embedding model in parallel in the background, so the first request does not wait for a cold load. The warm-up runs once, at start, with no retry. If Ollama is down, serve still starts and logs one line per model.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `keep_alive` | `"30m"` | How long Ollama keeps a model loaded after a call. A duration with units as a string (`"30m"`, `"1h30m"`), or a number of seconds without quotes (`-1` forever, `0` unload now). Anything else, such as `"300"` or `"1d"`, stops start-up with a config error. Empty or missing uses the default. |
+
 ### Grounding
 
 Every check stays in both modes: the quote must be word for word from a cited file the caller may see, figures must match, and any failure is a decline.
