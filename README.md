@@ -30,4 +30,17 @@ The server needs mutual TLS (TLS 1.2 or newer) and the bearer token together. A 
 
 Also `GET /v1/capabilities`, `/healthz`, `/readyz`. A model failure is a fixed 503, never `none`.
 
+Contract v0.2 (DRAFT): `reports/contract-v0.2.openapi.yaml`, a copy in `tests/contract-v0.2.openapi.yaml`, conformance cases in `tests/conformance/CASES.md`.
+
+| Rule | Provider behaviour |
+|---|---|
+| Request | Unknown fields are ignored. A narrowing field the provider does not support is 422 `unsupported_field`. |
+| `max_items`, `deadline_ms` | Clamped to `limits`, never rejected. |
+| Reply | `status` is `found` or `none`. `reason` is open. `deadline` and `step_limit` are transient. |
+| Ids | `<provider>:<path>@<date>[#s<n>]`, unique per reply. |
+| Errors | `{error, field?, retry_after_ms?}`. Retry-After on 429 and 503. |
+| Version | `/v1`. `capabilities.contract` is `"0.2"`. `index_version` and `supports` are required. |
+
+The server code follows v0.1 until the provider work for v0.2 lands. v0.1 is still tested via `tests/contract-v0.1.openapi.yaml`.
+
 A query over `max_query_chars` (500) is a 422 `{"error":"invalid","field":"query"}`, not a `none`. That is the contract behaviour. The `none` reason `input_too_long` is used only by the navigator path (`backend.answer` called directly), never by `/v1/ground`.

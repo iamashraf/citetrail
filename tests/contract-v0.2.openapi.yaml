@@ -1,0 +1,184 @@
+openapi: 3.1.0
+info:
+  title: cite grounding provider contract
+  version: 0.2-draft
+  description: |
+    Evidence-first contract between any LLM host and a knowledge provider. DRAFT, not frozen.
+    Evidence is verbatim, labelled source text. A provider vouches for its evidence, never for text it
+    did not write. The host checks the text it says against the evidence. Unavailable is HTTP 408, 429,
+    5xx, a timeout or a transport error, never a 200 with status none (except a transient none, see
+    x-rules B3).
+
+    Version axis (B5): the path is /v1 and capabilities.contract is "MAJOR.MINOR" ("0.2" now).
+    A host accepts the same MAJOR and uses capabilities.supports for features, never the minor.
+    Freeze as 1.0 only after the conformance suite passes with two different providers.
+
+    Changelog v0.1 to v0.2: see the x-changelog key at the end of this file. Rules are in x-rules.
+  contact: {name: citetrail draft}
+security:
+  - bearer: []
+  - mtls: []
+paths:
+  /v1/ground:
+    post:
+      operationId: ground
+      description: |
+        Read-only and safe to retry within the deadline. A provider ignores unknown request fields (B1).
+        A provider clamps max_items to limits.max_items and never rejects a larger value (S2).
+        A provider clamps deadline_ms to limits.max_deadline_ms and answers by the deadline (S9).
+      parameters:
+        - {$ref: '#/components/parameters/traceparent'}
+        - {$ref: '#/components/parameters/tracestate'}
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/GroundRequest'}}}}
+      responses:
+        '200': {description: "found or none. A none with a transient reason is unavailable to the host.", content: {application/json: {schema: {$ref: '#/components/schemas/GroundResponse'}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+        '415': {$ref: '#/components/responses/Error'}
+        '422': {$ref: '#/components/responses/Error', description: "invalid request, or error unsupported_field with field set (B1, S3)"}
+        '429': {$ref: '#/components/responses/ErrorRetry'}
+        '500': {$ref: '#/components/responses/Error'}
+        '502': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/ErrorRetry'}
+        '504': {$ref: '#/components/responses/Error'}
+  /v1/capabilities:
+    get:
+      operationId: capabilities
+      parameters:
+        - {$ref: '#/components/parameters/traceparent'}
+        - {$ref: '#/components/parameters/tracestate'}
+      responses:
+        '200': {description: capabilities, content: {application/json: {schema: {$ref: '#/components/schemas/Capabilities'}}}}
+        '401': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/ErrorRetry'}
+  /healthz: {get: {security: [], responses: {'200': {description: process up}}}}
+  /readyz: {get: {security: [], responses: {'200': {description: dependencies ready}, '503': {description: not ready}}}}
+components:
+  securitySchemes:
+    bearer: {type: http, scheme: bearer, description: "Shared secret per provider. The host-config provider name, the TLS identity and the evidence namespace are the same string."}
+    mtls: {type: mutualTLS, description: "Client certificate identity (URI SAN) per provider, checked by exact match."}
+  parameters:
+    traceparent: {name: traceparent, in: header, required: false, schema: {type: string}, description: "W3C trace context. Host sends it. Provider continues the trace and logs the trace id (S10)."}
+    tracestate: {name: tracestate, in: header, required: false, schema: {type: string}}
+  headers:
+    Retry-After: {description: "Seconds. Set on 429 and 503. Host honours it (S1, S2).", schema: {type: integer, minimum: 0}}
+  responses:
+    Error: {description: error, content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+    ErrorRetry:
+      description: error with Retry-After
+      headers: {Retry-After: {$ref: '#/components/headers/Retry-After'}}
+      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: {type: string, description: "Open vocabulary. Hosts ignore codes they do not know. Known: invalid, unsupported_field, unauthorized, too_large, overloaded."}
+        field: {type: string}
+        retry_after_ms: {type: integer, minimum: 0}
+        request_id: {type: string}
+    GroundRequest:
+      type: object
+      required: [query, labels, deadline_ms]
+      description: "Unknown fields are ignored by the provider (B1). Known fields are validated strictly."
+      properties:
+        query: {type: string, minLength: 1, description: "Standalone question, already masked by the host. At most limits.max_query_chars."}
+        labels: {type: array, minItems: 1, items: {type: string}, description: "Labels the caller may read. A document is visible only if ALL its labels are in this set. Unlabelled = visible to nobody. Unknown labels grant nothing."}
+        deadline_ms: {type: integer, minimum: 1, description: "Time left at send, includes provider queueing. The provider answers by then (none with reason deadline, or 503) and clamps to limits.max_deadline_ms (S9)."}
+        as_of: {type: string, format: date, description: "Edition need decided by the host. Absent: current editions only. Narrowing: send only if capabilities.supports.as_of is true (B1)."}
+        include_superseded: {type: boolean, default: false, description: "Narrowing: send only if capabilities.supports.include_superseded is true (B1)."}
+        max_items: {type: integer, minimum: 1, description: "Clamped by the provider to limits.max_items, never rejected (S2). Host clamps too."}
+        tags: {type: array, items: {type: string}, description: "Topic filter, not access. Narrowing: send only if capabilities.supports.tags is true (B1)."}
+        want_draft: {type: boolean, default: false}
+    GroundResponse:
+      type: object
+      required: [status, evidence, index_version, provider]
+      description: "Unknown reply fields are ignored by the host (B3)."
+      properties:
+        status: {enum: [found, none], description: "Closed. New outcomes go in reason, notes or flags, never a third status (B3)."}
+        reason:
+          type: string
+          description: "Required when none. Open vocabulary. Unknown reason with status none = final, non-cacheable none (B3)."
+          x-reason-classes:
+            final: [not_in_corpus, below_gate, refused, unanchored, input_too_long]
+            transient: [deadline, step_limit]
+        evidence: {type: array, items: {$ref: '#/components/schemas/Evidence'}, description: "Ids unique within the response (B4)."}
+        index_version: {type: string}
+        provider: {type: object, required: [name, version], properties: {name: {type: string}, version: {type: string}}}
+        draft: {type: object, description: "Optional."}
+        degraded: {type: boolean, description: "A degraded reply is never cached and never a final none (S8)."}
+        low_confidence: {type: boolean}
+        notes: {type: array, items: {type: string}, description: "Open vocabulary, e.g. rerank_skipped, truncated, retrieval_side_failed. Unknown notes are ignored (S8)."}
+        request_id: {type: string, description: "Lets a host correlate a reply with provider logs (S10)."}
+    Evidence:
+      type: object
+      required: [id, text, document_id, labels, sha256]
+      properties:
+        id:
+          type: string
+          pattern: '^[a-z][a-z0-9_-]{0,31}:[A-Za-z0-9._:@#/-]{1,200}$'
+          description: "Namespace is the HOST-CONFIG provider name, never self-declared. Hosts rewrite or check the prefix on receipt. Unique within a response. Stable for a given index_version and content. citetrail: full relative path plus effective_date, optional #s<n> span, e.g. citetrail:cards/fees@2026-01-01#s3 (B4)."
+        text: {type: string, description: "Verbatim after NFKC and whitespace normalisation."}
+        document_id: {type: string}
+        title: {type: string}
+        labels: {type: array, items: {type: string}}
+        effective_date: {type: [string, "null"], format: date}
+        superseded_by: {type: [string, "null"]}
+        sha256: {type: string, description: "sha256 of the normalised text"}
+        heading_path: {type: string}
+        tags: {type: array, items: {type: string}}
+        score: {type: number, description: "Provider-local."}
+    Capabilities:
+      type: object
+      required: [contract, provider, provenance, labels, limits, index_version, supports]
+      properties:
+        contract: {type: string, pattern: '^\d+\.\d+$', description: "MAJOR.MINOR, '0.2' now. Hosts accept the same MAJOR (B5)."}
+        provider: {type: object, properties: {name: {type: string}, version: {type: string}}}
+        provenance: {enum: [quotable, ungrounded], description: "Closed. Unknown = fail closed, no active role (B3)."}
+        labels: {type: array, items: {type: string}}
+        tags: {type: array, items: {type: string}}
+        limits:
+          type: object
+          properties:
+            max_query_chars: {type: integer}
+            max_items: {type: integer}
+            max_item_chars: {type: integer}
+            max_concurrency: {type: integer, description: "Host keeps a per-provider bulkhead of this size (S2)."}
+            max_deadline_ms: {type: integer, description: "Provider clamps deadline_ms to this (S9)."}
+        supports:
+          type: object
+          description: "Required. A narrowing request field is sent only when its flag is true (B1)."
+          properties: {draft: {type: boolean}, as_of: {type: boolean}, include_superseded: {type: boolean}, tags: {type: boolean}}
+        p95_ms: {type: [integer, "null"]}
+        index_version: {type: string, description: "Required. Host refreshes capabilities on a timer and when a reply carries a new index_version (S3)."}
+x-rules:
+  B1: "Provider ignores unknown request fields. Narrowing fields (as_of, include_superseded, tags) are sent only if capabilities.supports.<field> is true. A provider that gets an unsupported narrowing field returns 422 {error: unsupported_field, field}. The host routes to another provider, never ignores it."
+  B2: "Host registers providers lazily. No capabilities yet = unavailable, reason caps_unknown, retry timer. A 4xx other than 408/429 = host config error: attempt fails with reason config_http_<n>, logged at error, breaker failure, router goes to the next fallback, never escapes the router. A contract major mismatch is fail-closed for that provider only."
+  B3: "status is closed (found|none). Unknown reason with none = final, non-cacheable none. final reasons: not_in_corpus, below_gate, refused, unanchored, input_too_long. transient reasons: deadline, step_limit: routing treats a transient none as unavailable (falls through) and never caches it. Unknown provenance = fail closed. Unknown reply fields are ignored."
+  B4: "Evidence id namespace is the host-config provider name. id matches the Evidence.id pattern, is unique within a response, and is stable for a given index_version and content. Hosts rewrite or check the prefix on receipt."
+  B5: "One version axis: path /v1, capabilities.contract matches ^\\d+\\.\\d+$, info.version = contract + '-draft'. Hosts accept the same MAJOR and use supports for features."
+  S1: "Error body {error, field?, retry_after_ms?}. Listed statuses 400,401,403,404,413,415,422,429,500,502,503,504. Unavailable to hosts: 408, 429, 5xx, timeout, transport. Host config error: other 4xx. Retry-After on 429 and 503."
+  S2: "Provider clamps max_items and never rejects a larger one. Host clamps to capabilities.limits and keeps a per-provider bulkhead of limits.max_concurrency. A 429 does not count toward the consecutive-failure breaker. Retry-After is honoured."
+  S3: "capabilities.index_version and capabilities.supports are required. Host refreshes capabilities on a timer and when a reply carries a new index_version."
+  S8: "Optional reply field notes. A degraded reply is never cached and never a final none."
+  S9: "deadline_ms is time left at send and includes provider queueing. Provider answers by then (none/deadline or 503). Provider declares limits.max_deadline_ms and clamps. Host derives the socket timeout from the deadline (timeout_s only for capabilities)."
+  S10: "Optional request headers traceparent and tracestate. Provider continues the trace and logs the trace id. Reply may carry request_id. Host sends traceparent."
+x-changelog:
+  "0.2-draft":
+    - "B1 GroundRequest additionalProperties:false removed. Unknown fields ignored. 422 unsupported_field for narrowing fields."
+    - "B2 lazy registration, caps_unknown, config_http_<n>, per-provider fail-closed (host rules)."
+    - "B3 reason is an open string with final and transient classes. status stays closed. Unknown provenance fails closed."
+    - "B4 Evidence.id pattern, namespace = host-config provider name, unique, stable, span suffix."
+    - "B5 one version axis. contract pattern ^\\d+\\.\\d+$. info.version 0.2-draft (was 0.1.0-draft)."
+    - "S1 Error schema, 12 listed statuses, Retry-After header on 429 and 503."
+    - "S2 clamp max_items, bulkhead by max_concurrency, 429 not a breaker failure."
+    - "S3 index_version and supports required in Capabilities. supports gains include_superseded and tags."
+    - "S8 notes added to GroundResponse. degraded never cached."
+    - "S9 deadline_ms semantics. limits.max_deadline_ms added."
+    - "S10 traceparent and tracestate headers. request_id on GroundResponse and Error."
+    - "securitySchemes bearer and mutualTLS added (S5, partial: identity per provider is host config)."
+    - "Not in v0.2: S4, S6, S7 (Synapse side or later), N1-N7, S11, S12 (see CASES.md for conformance)."
+  "0.1.0-draft": ["initial draft"]
