@@ -1,6 +1,8 @@
 """Chat over Ollama (copied from ask-MeMo's llm.py, trimmed)."""
 
 import json
+import logging
+import re
 from typing import Any, Protocol
 
 import httpx
@@ -8,7 +10,24 @@ import httpx
 from citetrail import telemetry
 
 Messages = list[dict[str, str]]
+log = logging.getLogger(__name__)
 TIMEOUT = 600.0
+WARM_TIMEOUT = 120.0  # a cold load of a large model can take this long
+DEFAULT_KEEP_ALIVE = "30m"
+# an Ollama duration: seconds as a number ("300", "-1" for forever) or Go units ("30m", "1h30m")
+_DURATION = re.compile(r"-?\d+|(\d+(\.\d+)?(ns|us|µs|ms|s|m|h))+")
+
+
+def keep_alive(value: object) -> str:
+    """The config value as an Ollama duration. Missing, empty or malformed: the default."""
+    if value is None:
+        return DEFAULT_KEEP_ALIVE
+    if not isinstance(value, str):
+        raise ValueError('keep_alive must be a string such as "30m" (quote numbers)')
+    value = value.strip()
+    return value if _DURATION.fullmatch(value) else DEFAULT_KEEP_ALIVE
+
+
 MAX_REPLY_TOKENS = 8192  # stops runaway JSON output that would hit TIMEOUT
 
 
@@ -28,14 +47,18 @@ class OllamaEmbedder:
         model: str,
         base_url: str = "http://localhost:11434",
         transport: httpx.BaseTransport | None = None,
+        keep_alive: str = DEFAULT_KEEP_ALIVE,
     ):
         self.model = model
+        self.keep_alive = keep_alive
         self._http = httpx.Client(base_url=base_url, transport=transport)
 
     def embed(self, texts: list[str], timeout: float) -> list[list[float]]:
         try:
             resp = self._http.post(
-                "/api/embed", json={"model": self.model, "input": texts}, timeout=timeout
+                "/api/embed",
+                json={"model": self.model, "input": texts, "keep_alive": self.keep_alive},
+                timeout=timeout,
             )
             resp.raise_for_status()
             vectors = resp.json()["embeddings"]
@@ -53,14 +76,36 @@ class OllamaClient:
         base_url: str = "http://localhost:11434",
         num_ctx: int = 8192,
         transport: httpx.BaseTransport | None = None,
+        keep_alive: str = DEFAULT_KEEP_ALIVE,
     ):
         self.model = model
         self.num_ctx = num_ctx
+        self.keep_alive = keep_alive
         self._http = httpx.Client(base_url=base_url, timeout=TIMEOUT, transport=transport)
 
     def ping(self) -> None:
         """Is Ollama up? A metadata request: it loads no model and generates nothing."""
         self._http.get("/api/tags", timeout=2.0).raise_for_status()
+
+    def warm(self) -> bool:
+        """Load the model now: one 1-token chat with the normal num_ctx. Never raises."""
+        body = self._body([{"role": "user", "content": "hi"}], {"num_predict": 1})
+        try:
+            self._http.post("/api/chat", json=body, timeout=WARM_TIMEOUT).raise_for_status()
+        except httpx.HTTPError as err:
+            log.warning("ollama warm-up failed: %s", type(err).__name__)
+            return False
+        return True
+
+    def _body(self, messages: Messages, opts: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "model": self.model,
+            "messages": messages,
+            "stream": False,
+            "think": False,
+            "keep_alive": self.keep_alive,
+            "options": {"num_ctx": self.num_ctx, "num_predict": MAX_REPLY_TOKENS, **opts},
+        }
 
     def chat(
         self,
@@ -71,13 +116,7 @@ class OllamaClient:
         timeout: float | None = None,
         **opts: Any,
     ) -> str:
-        body: dict[str, Any] = {
-            "model": self.model,
-            "messages": messages,
-            "stream": False,
-            "think": False,
-            "options": {"num_ctx": self.num_ctx, "num_predict": MAX_REPLY_TOKENS, **opts},
-        }
+        body = self._body(messages, opts)
         if tools:
             body["tools"] = tools
         elif json_mode:
