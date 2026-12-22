@@ -28,7 +28,7 @@ def bundle_lock(out: Path, wait: float | None = None) -> Iterator[None]:
                 fcntl.flock(handle, fcntl.LOCK_EX | (0 if deadline is None else fcntl.LOCK_NB))
                 break
             except BlockingIOError:
-                if time.monotonic() >= deadline:
+                if deadline is None or time.monotonic() >= deadline:
                     raise Rejected(503, "busy") from None
                 time.sleep(0.01)
         try:
@@ -68,13 +68,16 @@ class Generations:
 
     def adopt(self) -> None:
         """Make source a symlink to a generation (once), then drop what a crash left behind."""
-        if not self.source.is_symlink():
+        if not self.source.is_symlink() and self.source.is_dir():
             gen = self._name("g")
-            if self.source.exists():
-                os.replace(self.source, gen)  # an existing plain dir becomes generation one
-            else:
-                gen.mkdir(parents=True)
+            os.replace(self.source, gen)  # an existing plain dir becomes generation one
             self.commit(gen)
+        elif not self.source.exists():  # nothing, or a link to nothing: recover, never start empty
+            kept = self._newest()
+            if kept is None:
+                kept = self._name("g")
+                kept.mkdir(parents=True)
+            self.commit(kept)
         current = self.source.resolve()
         for stray in self.source.parent.glob(f"{self.source.name}.g-*"):
             if stray.resolve() != current:  # a write that never committed, or an old generation
@@ -82,8 +85,16 @@ class Generations:
         for link in self.source.parent.glob(f"{self.source.name}.link-*"):
             link.unlink(missing_ok=True)
 
+    def _newest(self) -> Path | None:
+        """The newest generation a crash left: one with a manifest wins, else the newest dir."""
+        found = [p for p in self.source.parent.glob(f"{self.source.name}.g-*") if p.is_dir()]
+        sealed = [p for p in found if (p / "manifest.json").exists()]
+        return max(sealed or found, key=lambda p: p.stat().st_mtime, default=None)
+
     def stage(self, changes: dict[str, str | None]) -> Path:
         """The next generation: every current file, with these changes (None deletes)."""
+        if not self.source.is_dir():  # fail closed: a dangling source is for start() to repair
+            raise FileNotFoundError(self.source)
         gen = self._name("g")
         gen.mkdir()
         try:

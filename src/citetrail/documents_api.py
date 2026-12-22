@@ -2,6 +2,7 @@
 
 import sys
 from datetime import datetime
+from email.message import Message
 from typing import Protocol
 from urllib.parse import parse_qs, unquote
 
@@ -18,7 +19,7 @@ class Exchange(Protocol):
     """The part of the HTTP handler these routes use."""
 
     command: str
-    headers: object
+    headers: Message
     trace_id: str | None
 
     def _send(self, status: int, payload: dict, headers: dict | None = None) -> int: ...
@@ -77,9 +78,9 @@ def _write(ex: Exchange, store: Store, doc_id: str, args: dict, seen: dict) -> t
     return 200, state
 
 
-def serve(ex: Exchange, store: Store | None, write_token: str, path: str, query: str) -> int:
+def serve(ex: Exchange, store: Store | None, write_token: str | None, path: str, query: str) -> int:
     doc_id = unquote(path.removeprefix(PREFIX + "/")) if path != PREFIX else None
-    if store is None or doc_id == "":  # ingest is off, or an empty id
+    if store is None or write_token is None or doc_id == "":  # ingest is off, or an empty id
         return ex._send(404, {"error": "not_found"})
     allowed = ("GET",) if doc_id is None else ("GET", "PUT", "DELETE")
     if ex.command not in allowed:

@@ -8,6 +8,7 @@ import pytest
 from citetrail import server as srv
 from citetrail.backend import OKFBackend
 from citetrail.bundle import Bundle
+from citetrail.ground_request import MAX_DEADLINE_MS
 from citetrail.llm import OllamaClient
 from citetrail.server import MAX_BODY_BYTES, Invalid, Unsupported, make_server, validate
 from conftest import opened, said
@@ -723,7 +724,7 @@ def test_int_s1_an_unexpected_bug_is_a_500_with_an_error_body(serve, monkeypatch
 def test_int_s9_the_deadline_is_clamped_to_the_declared_maximum(serve):
     _, _, url = serve()
     declared = get(url, "/v1/capabilities").json()["limits"]["max_deadline_ms"]
-    assert declared == srv.MAX_DEADLINE_MS == 600_000
+    assert declared == MAX_DEADLINE_MS == 600_000
     assert validate({**GOOD, "deadline_ms": declared + 1})["deadline_ms"] == declared
     assert post(url, {**GOOD, "deadline_ms": declared * 10}).status_code == 200
 

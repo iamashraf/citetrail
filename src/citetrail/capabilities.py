@@ -1,20 +1,28 @@
 """GET /v1/capabilities: what this provider is, what it holds and what it accepts."""
 
-from citetrail.bundle import DOC_ID, RESERVED, concept_labels
+from typing import Any, Protocol
+
+from citetrail.bundle import DOC_ID, RESERVED, Bundle, concept_labels
 from citetrail.contract import KnowledgeBackend
 from citetrail.ground import MAX_ITEMS, PROVIDER, normalise
 from citetrail.ground_request import MAX_BODY_BYTES, MAX_DEADLINE_MS, MAX_QUERY_CHARS
 from citetrail.ingest import Store
+from citetrail.llm import LLMClient
 
 CONTRACT = "0.3"  # read paths are unchanged from 0.2: a 0.2 host keeps working
 
 
-def capabilities(
-    backend: KnowledgeBackend, max_concurrency: int, store: Store | None = None
-) -> dict:
+class BundleBackend(KnowledgeBackend, Protocol):
+    """A backend that answers from one in-memory bundle, which a write swaps."""
+
+    bundle: Bundle
+    llm: LLMClient
+
+
+def capabilities(backend: BundleBackend, max_concurrency: int, store: Store | None = None) -> dict:
     """supports.ingest is present and true only when a store (a write token) is configured."""
     concepts = backend.bundle.concepts.values()
-    caps = {
+    caps: dict[str, Any] = {
         "contract": CONTRACT,
         "provider": PROVIDER,
         "index_version": backend.bundle.index_version,

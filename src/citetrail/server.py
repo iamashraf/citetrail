@@ -13,14 +13,17 @@ import ssl
 import sys
 import threading
 import time
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import cast
 
 from citetrail import documents_api, telemetry
-from citetrail.capabilities import capabilities
-from citetrail.contract import KnowledgeBackend
+from citetrail.bundle import Bundle
+from citetrail.capabilities import BundleBackend, capabilities
 from citetrail.errors import RETRY, RETRY_MS, UNAVAILABLE, Invalid, Unsupported
 from citetrail.ground import ground
-from citetrail.ground_request import MAX_BODY_BYTES, MAX_DEADLINE_MS, validate  # noqa: F401
+from citetrail.ground_request import MAX_BODY_BYTES, validate
 from citetrail.ingest import Store
 
 HOST = "127.0.0.1"
@@ -34,7 +37,7 @@ ROUTES = {
 }
 
 
-def tls_context(cert: str, key: str, client_ca: str) -> ssl.SSLContext:
+def tls_context(cert: str | Path, key: str | Path, client_ca: str | Path) -> ssl.SSLContext:
     """Mutual TLS: a client without a certificate from client_ca fails the handshake."""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -53,7 +56,7 @@ def san_allowed(cert: dict, allowed) -> bool:
     return any(kind == "URI" and value in allowed for kind, value in cert.get("subjectAltName", ()))
 
 
-def ready(server) -> bool:
+def ready(server: _Server) -> bool:
     """Bundle loaded and versioned, and the model (if it can be pinged) reachable.
 
     The model answer is cached for READY_TTL_S so /readyz cannot be used to hammer it. Never
@@ -80,18 +83,25 @@ def ready(server) -> bool:
 
 class Handler(BaseHTTPRequestHandler):
     timeout = 30  # a stalled client frees its thread
+    peer_cert: dict
+    received: float
+    trace_id: str | None
+
+    @property
+    def srv(self) -> _Server:
+        return cast("_Server", self.server)
 
     def setup(self):
-        if self.server.tls:  # the handshake runs here, in the request thread: a stalled peer
+        if self.srv.tls:  # the handshake runs here, in the request thread: a stalled peer
             self.request.settimeout(self.timeout)  # cannot block accept, and a failure never
             self.request.do_handshake()  # reaches a route
             self.peer_cert = self.request.getpeercert() or {}  # the routes check it again
-            known = self.server.client_sans + self.server.write_sans
-            if self.server.client_sans and not san_allowed(self.peer_cert, known):
+            known = self.srv.client_sans + self.srv.write_sans
+            if self.srv.client_sans and not san_allowed(self.peer_cert, known):
                 raise IdentityRefused  # handle_error logs the fixed code; the socket just closes
         super().setup()
 
-    def log_message(self, format, *args):  # noqa: A002
+    def log_message(self, format, *args):
         """Silent: the default writes the request line, and error lines can echo input."""
 
     def _send(self, status: int, payload: dict, headers: dict | None = None) -> int:
@@ -110,25 +120,25 @@ class Handler(BaseHTTPRequestHandler):
         return scheme.lower() == "bearer" and hmac.compare_digest(given.encode(), token.encode())
 
     def _authorised(self) -> bool:
-        token = self.server.token
+        token = self.srv.token
         if token is None:  # --insecure-localhost: refuse a foreign Host (DNS rebinding)
-            port = self.server.server_address[1]
+            port = self.srv.server_port
             return self.headers.get("Host") in (f"{HOST}:{port}", f"localhost:{port}")
         return self.bearer_ok(token)
 
     def _sans_ok(self, sans: tuple[str, ...]) -> bool:
         """Per-route client identity. No list means any cert the CA signed (the CLI warns)."""
-        return not (self.server.tls and sans) or san_allowed(self.peer_cert, sans)
+        return not (self.srv.tls and sans) or san_allowed(self.peer_cert, sans)
 
     def _read_ok(self) -> bool:
         """The read identity. A write-only identity may not read, even with no read list."""
-        if self.server.client_sans:
-            return self._sans_ok(self.server.client_sans)
-        return not (self.server.tls and san_allowed(self.peer_cert, self.server.write_sans))
+        if self.srv.client_sans:
+            return self._sans_ok(self.srv.client_sans)
+        return not (self.srv.tls and san_allowed(self.peer_cert, self.srv.write_sans))
 
     def identity_ok(self) -> bool:
         """The write identity, for the document routes."""
-        return self._sans_ok(self.server.write_sans)
+        return self._sans_ok(self.srv.write_sans)
 
     def _read_json(self, limit: int = MAX_BODY_BYTES) -> object:
         if self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
@@ -151,23 +161,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(422, {"error": "unsupported_field", "field": str(err)})
             status = {"content_type": 415, "too_large": 413}.get(str(err), 422)
             return self._send(status, {"error": "invalid", "field": str(err)})
-        if not self.server.slots.acquire(blocking=False):
+        if not self.srv.slots.acquire(blocking=False):
             return self._send(429, {"error": "busy", "retry_after_ms": RETRY_MS}, RETRY)
         try:
             # deadline_ms is the time left when the host sent it: the body read counts against it
             request["deadline_ms"] -= round((time.monotonic() - self.received) * 1000)
-            return self._send(200, ground(self.server.backend, request))
+            return self._send(200, ground(self.srv.backend, request))
         except Exception:  # model down, bad reply, any bug: one fixed body
             return self._send(503, UNAVAILABLE, RETRY)
         finally:
-            self.server.slots.release()
+            self.srv.slots.release()
 
     def _route(self) -> int:
         path, _, query = self.path.partition("?")
         if path == documents_api.PREFIX or path.startswith(documents_api.PREFIX + "/"):
-            return documents_api.serve(
-                self, self.server.store, self.server.write_token, path, query
-            )
+            return documents_api.serve(self, self.srv.store, self.srv.write_token, path, query)
         allowed = [m for m, p in ROUTES if p == path]
         if not allowed:
             return self._send(404, {"error": "not_found"})
@@ -181,11 +189,11 @@ class Handler(BaseHTTPRequestHandler):
             case "ground":
                 return self._ground()
             case "capabilities":
-                return self._send(200, self.server.capabilities)
+                return self._send(200, self.srv.capabilities)
             case "healthz":
                 return self._send(200, {"status": "ok"})
             case _:
-                if ready(self.server):
+                if ready(self.srv):
                     return self._send(200, {"status": "ready"})
                 return self._send(503, UNAVAILABLE, RETRY)
 
@@ -215,18 +223,26 @@ class _Server(ThreadingHTTPServer):
     client_sans: tuple[str, ...] = ()
     write_sans: tuple[str, ...] = ()
     store: Store | None = None
+    token: str | None = None
+    write_token: str | None = None
+    max_concurrency: int = 2
+    slots: threading.BoundedSemaphore
+    clock: Callable[[], float]
+    ready_lock: threading.Lock
+    ready_cache: tuple[float, bool] | None = None
+    _live: tuple[BundleBackend, dict]
 
     # backend and capabilities change together in one assignment, so a request never reads a
     # new index_version beside an old bundle
     @property
-    def backend(self) -> KnowledgeBackend:
+    def backend(self) -> BundleBackend:
         return self._live[0]
 
     @property
     def capabilities(self) -> dict:
         return self._live[1]
 
-    def swap(self, bundle) -> None:
+    def swap(self, bundle: Bundle) -> None:
         backend = copy.copy(self.backend)  # same model and settings, the new bundle
         backend.bundle = bundle
         self._live = (backend, capabilities(backend, self.max_concurrency, self.store))
@@ -243,7 +259,7 @@ class _Server(ThreadingHTTPServer):
 
 
 def make_server(
-    backend: KnowledgeBackend,
+    backend: BundleBackend,
     token: str | None,
     host: str = HOST,
     port: int = 0,

@@ -561,10 +561,13 @@ class Test429:
         rig.start_ct(max_concurrency=1, handler=LongRetryAfter)  # sends Retry-After: 120
         rig.start_synapse()
         held = hold_the_only_slot(rig)
-        got = rig.ask(PUBLIC_Q)  # asks time out after 30 s, so waiting 120 s would fail here
+        t0 = time.monotonic()
+        got = rig.ask(PUBLIC_Q)
+        took = time.monotonic() - t0
         b = rig.breaker()
         release(rig, held)
         assert got == {"status": 503, "json": {"detail": "search unavailable"}}  # no fallback
+        assert took < 10, "Synapse waited for the slot instead of falling through"  # 120 s asked
         assert rig.count("POST", "/v1/ground", 429) == 1
         assert "unavailable code=http_429" in rig.synapse_logs()
         assert b["failures"] == 3 and 20 < b["left"] <= 30  # open, and 120 s was cut to 30

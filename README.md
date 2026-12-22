@@ -30,7 +30,7 @@ The server needs mutual TLS (TLS 1.2 or newer) and the bearer token together. A 
 
 Also `GET /v1/capabilities`, `/healthz`, `/readyz`. A model failure is a fixed 503, never `none`.
 
-Contract v0.2 (DRAFT): `reports/contract-v0.2.openapi.yaml`, a copy in `tests/contract-v0.2.openapi.yaml`, conformance cases in `tests/conformance/CASES.md`.
+Contract v0.3: `tests/contract-v0.3.openapi.yaml` (v0.2 read paths are unchanged), conformance cases in `tests/conformance/CASES.md`.
 
 | Rule | Provider behaviour |
 |---|---|
@@ -39,7 +39,7 @@ Contract v0.2 (DRAFT): `reports/contract-v0.2.openapi.yaml`, a copy in `tests/co
 | Reply | `status` is `found` or `none`. `reason` is open. `deadline` and `step_limit` are transient. |
 | Ids | `<provider>:<path>@<date>[#s<n>]`, unique per reply. |
 | Errors | `{error, field?, retry_after_ms?}`. Retry-After on 429 and 503. |
-| Version | `/v1`. `capabilities.contract` is `"0.2"`. `index_version` and `supports` are required. |
+| Version | `/v1`. `capabilities.contract` is `"0.3"`. `index_version` and `supports` are required. |
 
 ## Ingest (contract v0.3, optional)
 

@@ -183,3 +183,22 @@ def test_state_carries_what_a_reconciler_needs_to_diff(store):
             "effective_date", "applied_index_version", "updated_at", "index_version")  # fmt: skip
     assert all(key in state for key in keys)
     assert state["tags"] == ["a", "b"] and state["content_sha256"] == body()["content_sha256"]
+
+
+def test_a_readme_in_the_source_does_not_count_against_max_documents(tmp_path):
+    s = Store(tmp_path / "source", tmp_path / "bundle", max_documents=1)
+    s.start()
+    (s.source / "README.md").write_text("describes the folder\n")
+    (s.source / "Index.md").write_text("not a document either\n")
+    assert s.put("fees-a", body())[1] == "applied"
+
+
+def test_superseding_an_id_that_is_already_withdrawn_keeps_its_tombstone(store):
+    store.put("fees-a", body())
+    store.put("fees-b", body("# B\n\nfee b\n", supersedes=["fees-a"]))
+    first = store.get("fees-a")
+    store.put("fees-c", body("# C\n\nfee c\n", supersedes=["fees-a"]))
+    again = store.get("fees-a")
+    for key in ("withdrawn_at", "withdrawn_index_version", "updated_at", "revision"):
+        assert again[key] == first[key]
+    assert again["state"] == "withdrawn"

@@ -9,6 +9,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import Any, NamedTuple
 from urllib.parse import unquote
 
 import yaml
@@ -87,9 +88,25 @@ def _entry(title: str, path: str, description: str) -> str:
     return f"* [{title}](/{path}) - {description}\n"
 
 
-def _render(source: Path, out: Path) -> int:
-    """Write one concept per source document that has front matter into the empty dir out."""
-    docs = {}
+class Doc(NamedTuple):
+    path: str
+    kind: str
+    title: str
+    description: str
+    meta: dict
+    body: str
+
+
+def _grab(pattern: str, body: str) -> str:
+    found = re.search(pattern, body, re.M)
+    if found is None:  # check_document has already refused a body without them
+        raise ValueError("a document without a title and a paragraph")
+    return found[1].strip()
+
+
+def _load(source: Path) -> dict[str, Doc]:
+    """Every source document that has front matter, checked, by stem."""
+    docs: dict[str, Doc] = {}
     for src in sorted(source.glob("*.md")):
         meta, body = split_front_matter(_read(src))
         if not meta:  # README.md describes the folder
@@ -101,46 +118,56 @@ def _render(source: Path, out: Path) -> int:
         section, kind = next(
             (v for k, v in BY_PREFIX.items() if src.stem.startswith(k)), ("products", "Product")
         )
-        title = re.search(r"^# (.+)$", body, re.M)[1].strip()
-        description = re.search(r"^# .+\n\n(.+)$", body, re.M)[1].strip()
+        description = _grab(r"^# .+\n\n(.+)$", body)
         # the first paragraph alone does not say which facts a file holds
         headings = "; ".join(h.strip() for h in re.findall(r"^##+ (.+)$", body, re.M))
         if headings:
             description += f" Sections: {headings}."
-        docs[src.stem] = (f"{section}/{src.name}", kind, title, description, meta, body)
+        docs[src.stem] = Doc(
+            f"{section}/{src.name}", kind, _grab(r"^# (.+)$", body), description, meta, body
+        )
+    return docs
 
-    tags = {s: re.findall(r"[^,\s]+", str(d[4].get("tags", ""))) for s, d in docs.items()}
-    for stem, (path, kind, title, description, meta, body) in docs.items():
-        newer = meta.get("superseded_by")
-        front = {"type": kind, "title": title, "description": description, "tags": tags[stem]}
-        front["status"] = "deprecated" if newer else "stable"
+
+def _write_concepts(docs: dict[str, Doc], out: Path) -> None:
+    tags = {s: re.findall(r"[^,\s]+", str(d.meta.get("tags", ""))) for s, d in docs.items()}
+    for stem, doc in docs.items():
+        newer = doc.meta.get("superseded_by")
+        front: dict[str, Any] = {
+            "type": doc.kind,
+            "title": doc.title,
+            "description": doc.description,
+        }
+        front |= {"tags": tags[stem], "status": "deprecated" if newer else "stable"}
         newer = newer if newer in docs else None  # a withdrawn successor: deprecated, no successor
         if newer:
-            front["superseded_by"] = "/" + docs[newer][0]
+            front["superseded_by"] = "/" + docs[newer].path
         # No `verified` or `stale_after`: the sources give neither, and the spec says do not invent.
         front["generated"] = {"by": "citetrail/0.1.0"}
-        front["sources"] = [{"resource": f"urn:synapse-docs:{stem}", "title": title}]
+        front["sources"] = [{"resource": f"urn:synapse-docs:{stem}", "title": doc.title}]
         for key in ("audience", "approved_by", "effective_date"):
-            front[f"x-synapse-{key}"] = str(meta.get(key, ""))
-        if "labels" in meta:
-            front["x-synapse-labels"] = meta["labels"]
+            front[f"x-synapse-{key}"] = str(doc.meta.get(key, ""))
+        if "labels" in doc.meta:
+            front["x-synapse-labels"] = doc.meta["labels"]
 
         links = [newer] if newer else []
-        links += [s for s, d in docs.items() if d[4].get("superseded_by") == stem]
+        links += [s for s, d in docs.items() if d.meta.get("superseded_by") == stem]
         shared = sorted(
             (-len(set(tags[stem]) & set(tags[s])), s) for s in docs if s != stem and s not in links
         )
         links += [s for score, s in shared if score][:4]
-        related = "".join(f"* [{docs[s][2]}](/{docs[s][0]})\n" for s in links)
-        _write(out / path, _front(front) + body + (RELATED + related if related else ""))
+        related = "".join(f"* [{docs[s].title}](/{docs[s].path})\n" for s in links)
+        _write(out / doc.path, _front(front) + doc.body + (RELATED + related if related else ""))
 
+
+def _write_indexes(docs: dict[str, Doc], out: Path) -> None:
     for section in SECTIONS:
-        current, old = [], []
-        for path, _, title, description, meta, _ in docs.values():
-            if path.startswith(section + "/"):
-                (old if meta.get("superseded_by") else current).append(
-                    _entry(title, path, description)
-                )
+        current: list[str] = []
+        old: list[str] = []
+        for doc in docs.values():
+            if doc.path.startswith(section + "/"):
+                entry = _entry(doc.title, doc.path, doc.description)
+                (old if doc.meta.get("superseded_by") else current).append(entry)
         text = f"# {section.title()}\n\n" + "".join(current)
         if old:
             text += "\n# Superseded editions\n\n" + "".join(old)
@@ -153,6 +180,13 @@ def _render(source: Path, out: Path) -> int:
     }
     entries = "".join(_entry(s.title(), f"{s}/index.md", d) for s, d in SECTIONS.items())
     _write(out / "index.md", _front(root) + "# Sections\n\n" + entries)
+
+
+def _render(source: Path, out: Path) -> int:
+    """Write one concept per source document that has front matter into the empty dir out."""
+    docs = _load(source)
+    _write_concepts(docs, out)
+    _write_indexes(docs, out)
     return len(docs)
 
 
@@ -269,12 +303,13 @@ def is_stale(value: object, now: datetime) -> bool:
     """OKF §5.5: absent is not stale; a value that cannot be parsed is never fresh."""
     if value in (None, ""):
         return False
+    when: Any = value  # YAML gives a date or a datetime, a string is parsed below
     try:
         if isinstance(value, str):  # date only is 10 characters
-            value = (date if len(value) == 10 else datetime).fromisoformat(value)
-        if not isinstance(value, datetime):
-            value = datetime(value.year, value.month, value.day, tzinfo=UTC)
-        return now >= value
+            when = (date if len(value) == 10 else datetime).fromisoformat(value)
+        if not isinstance(when, datetime):
+            when = datetime(when.year, when.month, when.day, tzinfo=UTC)
+        return now >= when
     except ValueError, TypeError, AttributeError:
         return True
 
