@@ -14,18 +14,24 @@ log = logging.getLogger(__name__)
 TIMEOUT = 600.0
 WARM_TIMEOUT = 120.0  # a cold load of a large model can take this long
 DEFAULT_KEEP_ALIVE = "30m"
-# an Ollama duration: seconds as a number ("300", "-1" for forever) or Go units ("30m", "1h30m")
-_DURATION = re.compile(r"-?\d+|(\d+(\.\d+)?(ns|us|µs|ms|s|m|h))+")
+KeepAlive = str | int
+# Go duration syntax with units: Ollama parses a JSON string with time.ParseDuration
+_DURATION = re.compile(r"[-+]?((\d+(\.\d*)?|\.\d+)(ns|us|µs|μs|ms|s|m|h))+")
 
 
-def keep_alive(value: object) -> str:
-    """The config value as an Ollama duration. Missing, empty or malformed: the default."""
-    if value is None:
+def keep_alive(value: object) -> KeepAlive:
+    """The config value as Ollama takes it: an int is seconds (-1 forever, 0 unload now),
+    a string is a Go duration with units ("30m", "1h30m") or "0". Missing or empty: the default."""
+    if value is None or (isinstance(value, str) and not value.strip()):
         return DEFAULT_KEEP_ALIVE
-    if not isinstance(value, str):
-        raise ValueError('keep_alive must be a string such as "30m" (quote numbers)')
-    value = value.strip()
-    return value if _DURATION.fullmatch(value) else DEFAULT_KEEP_ALIVE
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, str) and (value.strip() == "0" or _DURATION.fullmatch(value.strip())):
+        return value.strip()
+    raise ValueError(
+        f"keep_alive {value!r} is not valid: use a number of seconds (-1 forever, 0 unload) "
+        'or a duration with units such as "30m" or "1h30m" ("300" and "-1" need no quotes)'
+    )
 
 
 MAX_REPLY_TOKENS = 8192  # stops runaway JSON output that would hit TIMEOUT
@@ -47,7 +53,7 @@ class OllamaEmbedder:
         model: str,
         base_url: str = "http://localhost:11434",
         transport: httpx.BaseTransport | None = None,
-        keep_alive: str = DEFAULT_KEEP_ALIVE,
+        keep_alive: KeepAlive = DEFAULT_KEEP_ALIVE,
     ):
         self.model = model
         self.keep_alive = keep_alive
@@ -76,7 +82,7 @@ class OllamaClient:
         base_url: str = "http://localhost:11434",
         num_ctx: int = 8192,
         transport: httpx.BaseTransport | None = None,
-        keep_alive: str = DEFAULT_KEEP_ALIVE,
+        keep_alive: KeepAlive = DEFAULT_KEEP_ALIVE,
     ):
         self.model = model
         self.num_ctx = num_ctx
@@ -92,7 +98,7 @@ class OllamaClient:
         body = self._body([{"role": "user", "content": "hi"}], {"num_predict": 1})
         try:
             self._http.post("/api/chat", json=body, timeout=WARM_TIMEOUT).raise_for_status()
-        except httpx.HTTPError as err:
+        except (httpx.HTTPError, httpx.InvalidURL) as err:
             log.warning("ollama warm-up failed: %s", type(err).__name__)
             return False
         return True

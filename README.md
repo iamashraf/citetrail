@@ -67,11 +67,11 @@ The vectors live in `bundle.embeddings.json` beside the bundle, keyed by a hash 
 
 ### Model warm-up
 
-`citetrail serve` opens its port at once, then loads the chat model and the embedding model in the background, so the first request does not wait for a cold load. If Ollama is down, serve still starts and logs one line.
+`citetrail serve` opens its port at once, then loads the chat model and the embedding model in parallel in the background, so the first request does not wait for a cold load. The warm-up runs once, at start, with no retry. If Ollama is down, serve still starts and logs one line per model.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `keep_alive` | `"30m"` | How long Ollama keeps a model loaded after a call. An Ollama duration as a string (`"30m"`, `"1h"`, `"-1"` for forever). A malformed value uses the default. A non-string value is a config error. |
+| `keep_alive` | `"30m"` | How long Ollama keeps a model loaded after a call. A duration with units as a string (`"30m"`, `"1h30m"`), or a number of seconds without quotes (`-1` forever, `0` unload now). Anything else, such as `"300"` or `"1d"`, stops start-up with a config error. Empty or missing uses the default. |
 
 ### Grounding
 
