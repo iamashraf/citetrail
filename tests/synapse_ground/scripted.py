@@ -27,10 +27,13 @@ class Model:
     def __init__(self, script):
         self.script, self.shown, self.fail, self.delay = script, [], False, 0.0
         self.entered = threading.Event()  # set when a request reaches the model
+        self.hold: threading.Event | None = None  # while set up and unset, a request waits here
 
     def chat(self, messages, json_mode=False, **opts):
         self.entered.set()
         time.sleep(self.delay)
+        if self.hold is not None:
+            self.hold.wait(30)
         if self.fail:
             raise RuntimeError("model down")
         self.shown += [m["content"] for m in messages if m["role"] != "assistant"]

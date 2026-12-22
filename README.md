@@ -41,6 +41,15 @@ Contract v0.2 (DRAFT): `reports/contract-v0.2.openapi.yaml`, a copy in `tests/co
 | Errors | `{error, field?, retry_after_ms?}`. Retry-After on 429 and 503. |
 | Version | `/v1`. `capabilities.contract` is `"0.2"`. `index_version` and `supports` are required. |
 
+## Ingest (contract v0.3, optional)
+
+Set `CITETRAIL_WRITE_TOKEN` (it must differ from `CITETRAIL_TOKEN`) and the server also takes `PUT`, `DELETE` and `GET` on `/v1/documents/{id}` and `GET /v1/documents`. Documents live in `--source` (default `data/source`, not in git) and the bundle is rebuilt from them at start and after each write. Over mutual TLS `--tls-ingest-san` (repeatable) is required: it names who may write, and an identity may not also be in `--tls-client-san`. `--ingest-label` (repeatable) limits the labels a document may carry. Without the write token the routes are 404 and `supports.ingest` is absent. Contract: `tests/contract-v0.3.openapi.yaml`, rules I1 to I8 in `tests/conformance/CASES.md`.
+
+```
+export CITETRAIL_WRITE_TOKEN=$(openssl rand -hex 16)
+uv run citetrail serve --source data/source --tls-ingest-san spiffe://example.org/ns/synapse/sa/ingest ...
+```
+
 A query over `max_query_chars` (500) is a 422 `{"error":"invalid","field":"query"}`, not a `none`. That is the contract behaviour. The `none` reason `input_too_long` is used only by the navigator path (`backend.answer` called directly), never by `/v1/ground`.
 
 ## Modes

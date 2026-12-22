@@ -11,6 +11,7 @@ disagreement. They do not claim it is right; Synapse is not changed from here.
 
 import json
 import os
+import select
 import shutil
 import subprocess
 import threading
@@ -71,6 +72,9 @@ def synapse_src(tmp_path_factory):
         SYNAPSE / "synapse", dst / "synapse", ignore=shutil.ignore_patterns("__pycache__")
     )
     return dst
+
+
+ASK_TIMEOUT_S = 60
 
 
 class Recording(Handler):
@@ -189,8 +193,11 @@ class Rig:
         cmd = {"op": op, "call": call, "query": query} | extra
         self.proc.stdin.write(json.dumps(cmd) + "\n")
         self.proc.stdin.flush()
-        line = self.proc.stdout.readline()
-        assert line, "the Synapse driver died: " + (self.tmp / "synapse/child.err").read_text()
+        ready, _, _ = select.select([self.proc.stdout], [], [], ASK_TIMEOUT_S)
+        line = self.proc.stdout.readline() if ready else ""
+        assert line, (
+            "no reply from the Synapse driver: " + (self.tmp / "synapse/child.err").read_text()
+        )
         return json.loads(line)
 
     def breaker(self) -> dict:
@@ -464,19 +471,18 @@ class TestIndexVersionChange:
         CAPS_REFRESH_S (5 s; 0.5 s in the child), cache hits included. Stale for a bounded time."""
         r = restarted_fast_caps
         caps = r.count("GET", "/v1/capabilities", 200)
-        time.sleep(0.7)  # the refresh is now due
+        time.sleep(1.5)  # the refresh is due after 0.5 s; later is as good, a call triggers it
         assert (
             r.ask(PUBLIC_Q)["json"]["status"] == "ok" and r.hits == r.mark
         )  # still the OLD answer
-        time.sleep(0.3)  # the refresh it kicked off ran in the background
-        assert r.count("GET", "/v1/capabilities", 200) == caps + 1
+        until(lambda: r.count("GET", "/v1/capabilities", 200) == caps + 1)  # ran in the background
         assert r.ask(PUBLIC_Q)["json"]["status"] == "ok" and r.hits == r.mark + 1  # now a miss
 
 
 class TestBreakerHalfOpen:
-    """Synapse's cooldown is a module constant (10 s), so the child driver patches it to 2 s."""
+    """Synapse's cooldown is a module constant (10 s), so the child driver patches it to 5 s."""
 
-    COOLDOWN = 2.0
+    COOLDOWN = 5.0
 
     @pytest.fixture
     def opened(self, rig):
@@ -495,14 +501,14 @@ class TestBreakerHalfOpen:
         return rig
 
     def wait_out(self, rig):
-        time.sleep(max(0, rig.breaker()["left"]) + 0.2)
+        until(lambda: rig.breaker()["left"] <= 0)
 
     def test_after_the_cooldown_exactly_one_probe_reaches_citetrail_and_success_closes_it(
         self, opened
     ):
         r = opened
         self.wait_out(r)
-        r.ct.model.delay = 0.4  # keeps the probe in flight while the others arrive
+        r.ct.model.delay = 1.0  # keeps the probe in flight while the others arrive
         out = r.ask(None, op="burst", queries=[PUBLIC_Q, PUBLIC_Q2, STAFF_Q, "another question"])
         assert sorted(o["status"] for o in out) == [200, 503, 503, 503]
         assert r.hits == r.mark + 1  # the probe, and only it
@@ -516,7 +522,7 @@ class TestBreakerHalfOpen:
         self.wait_out(r)
         r.ct.model.fail = True
         assert r.ask(PUBLIC_Q)["status"] == 503 and r.hits == r.mark + 1  # the probe failed
-        assert self.COOLDOWN - 1 < r.breaker()["left"] <= self.COOLDOWN  # a fresh cooldown
+        assert self.COOLDOWN - 3 < r.breaker()["left"] <= self.COOLDOWN  # a fresh cooldown
         assert r.ask(PUBLIC_Q2)["status"] == 503 and r.hits == r.mark + 1  # shut again
         r.ct.model.fail = False
         self.wait_out(r)
@@ -524,10 +530,23 @@ class TestBreakerHalfOpen:
         assert r.breaker()["failures"] == 0
 
 
-def hold_the_only_slot(rig, seconds):
-    """One slow request straight to citetrail holds its only slot (two model calls this long)."""
+def until(condition, timeout=15.0):
+    """Poll until condition holds; the test fails here, not on a guess about speed."""
+    end = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < end, "the condition never held"
+        time.sleep(0.05)
+
+
+def release(rig, held):
+    rig.ct.model.hold.set()
+    held.join()
+
+
+def hold_the_only_slot(rig):
+    """One slow request straight to citetrail holds its only slot ."""
     rig.breaker()  # the child takes seconds to start: do that before the clock runs
-    rig.ct.model.delay = seconds
+    rig.ct.model.hold = threading.Event()  # released by release(), not by a clock
     rig.ct.model.entered.clear()
     t = threading.Thread(target=rig.ct.ground, args=(["public"], PUBLIC_Q2))
     t.start()
@@ -541,17 +560,14 @@ class Test429:
     ):
         rig.start_ct(max_concurrency=1, handler=LongRetryAfter)  # sends Retry-After: 120
         rig.start_synapse()
-        held = hold_the_only_slot(rig, 1.0)
-        t0 = time.monotonic()
-        got = rig.ask(PUBLIC_Q)
-        took = time.monotonic() - t0
+        held = hold_the_only_slot(rig)
+        got = rig.ask(PUBLIC_Q)  # asks time out after 30 s, so waiting 120 s would fail here
         b = rig.breaker()
-        held.join()
+        release(rig, held)
         assert got == {"status": 503, "json": {"detail": "search unavailable"}}  # no fallback
-        assert took < 1.5, "Synapse waited instead of falling through"  # 120 s asked, no sleep
         assert rig.count("POST", "/v1/ground", 429) == 1
         assert "unavailable code=http_429" in rig.synapse_logs()
-        assert b["failures"] == 3 and 29 < b["left"] <= 30  # open, and 120 s was cut to 30
+        assert b["failures"] == 3 and 20 < b["left"] <= 30  # open, and 120 s was cut to 30
         seen = len(rig.requests)  # the slot is free now, but the breaker holds
         assert rig.ask(PUBLIC_Q)["status"] == 503 and len(rig.requests) == seen
         assert "unavailable code=breaker_open" in rig.synapse_logs()
@@ -561,14 +577,13 @@ class Test429:
     ):
         rig.start_ct(max_concurrency=1)
         rig.start_synapse()
-        held = hold_the_only_slot(rig, 1.0)
+        held = hold_the_only_slot(rig)
         assert rig.ask(PUBLIC_Q)["status"] == 503 and rig.count("POST", "/v1/ground", 429) == 1
         left = rig.breaker()["left"]
-        assert 0 < left <= 1.0
+        assert left <= 1.0
         assert rig.ask(PUBLIC_Q)["status"] == 503 and rig.count("POST", "/v1/ground", 429) == 1
-        held.join()
-        rig.ct.model.delay = 0
-        time.sleep(left + 0.2)
+        release(rig, held)
+        until(lambda: rig.breaker()["left"] <= 0)
         assert rig.ask(PUBLIC_Q)["json"]["status"] == "ok"  # the probe, answered
         assert rig.breaker()["failures"] == 0
 

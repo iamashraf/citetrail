@@ -6,7 +6,6 @@ Set mode per request: fake.mode = "5xx". Real HTTP on an ephemeral loopback port
 import hashlib
 import json
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MODES = (
@@ -141,7 +140,7 @@ class _Handler(BaseHTTPRequestHandler):
             reason = "not_in_corpus" if mode == "none" else "input_too_long"
             answer.update(status="none", reason=reason, evidence=[])
         elif mode == "slow":
-            time.sleep(fake.delay)
+            fake.released.wait(fake.delay)
         elif mode in _HTTP_FAULTS:
             status, payload, extra = _HTTP_FAULTS[mode]
             return self._json(status, payload, extra=extra)
@@ -187,6 +186,7 @@ class FakeProvider:
                        "max_concurrency": 4}  # fmt: skip
         self.supports = {"as_of": True, "include_superseded": False}
         self.peak = self.inflight = 0  # concurrent ground calls seen
+        self.released = threading.Event()  # set on stop: a "slow" reply ends at once
         self._lock = threading.Lock()
         self.server = _Server(("127.0.0.1", 0), _Handler)
         self.server.fake = self
@@ -201,5 +201,6 @@ class FakeProvider:
         self.stop()
 
     def stop(self):
+        self.released.set()
         self.server.shutdown()
         self.server.server_close()

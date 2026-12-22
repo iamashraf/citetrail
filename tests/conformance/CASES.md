@@ -1,6 +1,6 @@
-# Conformance cases (contract v0.2 draft)
+# Conformance cases (contract v0.3 draft)
 
-One row per rule in `contract-v0.2.openapi.yaml` (`x-rules`). Each row has a provider-side check and a host-side check.
+One row per rule in `contract-v0.3.openapi.yaml` (`x-rules`). Rules B1 to S10 are unchanged from v0.2. I1 to I8 are the optional write path. Each row has a provider-side check and a host-side check.
 A provider passes when every provider-side check passes. A host library passes when every host-side check passes against a fake provider.
 The runner does not exist yet (review item S12). Do not freeze 1.0 until it passes with two different providers.
 
@@ -17,8 +17,16 @@ The runner does not exist yet (review item S12). Do not freeze 1.0 until it pass
 | S8 | Reply with notes: list of strings. degraded is true when rerank is skipped. | Unknown notes ignored. degraded reply not cached and not a final none. |
 | S9 | Reply arrives by deadline_ms (none/deadline or 503). deadline_ms above limits.max_deadline_ms is clamped. Queue time counts. | deadline_ms sent is time left at send. Socket timeout is derived from it, not from timeout_s. timeout_s used only for capabilities. |
 | S10 | traceparent in: trace id appears in the provider log. request_id may be in the reply. | traceparent sent on every call. Reply request_id logged with the attempt. |
+| I1 | PUT, DELETE, GET on /v1/documents with the read token: 401. The write token on /v1/ground and /v1/capabilities: 401. Under mTLS a read identity on a write route and a write identity on a read route: 403. Equal tokens, or mutual TLS with no write identity, or one identity in both lists: the provider refuses to start. A write-only identity on a read route is 403 even with no read list. Ingest off: the routes are 404 and supports.ingest is absent. | The host sends the write token only on a connection pinned to the provider identity. 401 or 403 on a write marks that provider's ingest down and alerts once. 409, 413, 422 are stored on the document row and never count as a read breaker failure. |
+| I2 | revision absent is 1. Live doc: lower revision 409 stale_revision, equal with another record 409 revision_conflict, equal with the same record 200 with the same index_version. A label change with the same text and revision is 409, not a no-op. record_sha256 of {id fees-cards-2026, text "# Card fees\n\nThe late payment fee is £12.\n", labels [verified, public], effective_date 2026-01-01} is 2e758a3ab774073243b06a686ee5c2896fb6abfb15634525bbf5a906e7aac1cb (canonical JSON `{"effective_date":"2026-01-01","id":"fees-cards-2026","labels":["public","verified"],"text":"# Card fees\n\nThe late payment fee is £12.\n"}`; empty tags, approved_by, source and supersedes are omitted). | On 409 the host GETs the document and compares. It never marks done silently. |
+| I3 | DELETE twice: 200 both, same state. After a withdrawn DELETE any PUT of the id is 409 withdrawn at any revision. A ground request received after the DELETE reply never cites it. withdrawn_index_version is set. reason=unrouted lets the id return. DELETE of an unknown id is a tombstone. | The host drops evidence whose document_id is a withdrawn id, with an alert, and drops cached ground results of the provider on a new index_version. |
+| I4 | PUT with supersedes [old]: one 200, one new index_version, old is withdrawn, ground cites only the new. A repeat is a no-op. A bad PUT with supersedes changes nothing. supersedes naming the document itself or a bad id is 422 field supersedes. | One request per edition. The console says the old edition is withdrawn for good. |
+| I5 | An id outside limits.document_id_pattern or in limits.reserved_ids: 422 field id. Text without a title, blank line and paragraph, with leading front matter, a Related marker, CR, a BOM or a lone surrogate: 422 field text. Wrong content_sha256: 422 sha_mismatch. effective_date two days ahead of the provider UTC date, or in week form: 422 field effective_date. max_document_bytes passes, one byte more is 413. max_documents plus one is 413. ?dry_run=true returns valid and stores nothing. | The host runs dry_run for every routed provider at upload and shows the refusal before approval. content_sha256 is over the body only. |
+| I6 | Empty labels: 422. A label outside ingest_labels: 403 label_not_allowed. A document is visible only to a caller holding ALL its labels. | Audience maps to one label, plus the scope label. The host refuses a label outside ingest_labels at approval time. |
+| I7 | A synchronous provider answers 200. An async provider (supports.ingest_async) answers 202 pending and GET /v1/documents/{id} reaches indexed or failed with error. A read never returns two revisions of one document. A no-op never changes index_version. | The host polls GET until revision and record_sha256 match. A provider backend 5xx is retried with the same revision. It treats index_version as opaque. |
+| I8 | GET /v1/documents lists id, revision, state, content_sha256, record_sha256, labels, supersedes, never text, with cursor, state and updated_since. Each write logs one audit line with ids, counts and hashes and never text, title or label values. | A reconciler diffs desired against the list and acts. It writes a document.sync audit row per document and provider. |
 
-## Not covered in v0.2
+## Not covered in v0.3
 
 | Item | Reason |
 |---|---|
@@ -27,3 +35,7 @@ The runner does not exist yet (review item S12). Do not freeze 1.0 until it pass
 | S6 label ceiling per credential | Later |
 | S7 label model | Later |
 | S11, S12, N1 to N7 | Later |
+| Partial success across providers | Host side: one row per (document, provider), a console status per provider, a warning when a routed provider has no supports.ingest |
+| Two write paths | A provider that ingests by this API does not also read an export folder. citetrail reads only its own source dir |
+| Batch PUT | Not needed: an edition is one PUT with supersedes |
+| supersedes_mode (keep the old edition as deprecated) | Later, additive |

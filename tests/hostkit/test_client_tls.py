@@ -39,7 +39,7 @@ def fails(client) -> ProviderUnavailable:
 
 def test_cert_paths_and_a_context_both_work(url, pki):
     paths = GroundClient(url, TOKEN, cert_files=(pki.client.crt, pki.client.key, pki.ca))
-    assert paths.register()["contract"] == "0.2"
+    assert paths.register()["contract"] == "0.3"
     ctx = GroundClient(url, TOKEN, ssl_context=context(pki.ca, pki.client))
     result = ctx.register() and ctx.ground("late fee?", ["public"], 5000)
     assert result.status == "found"
