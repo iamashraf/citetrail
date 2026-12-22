@@ -16,6 +16,7 @@ REASONS = {
     "uncited": "below_gate",
     "figures": "below_gate",
     "currency": "below_gate",
+    "quote": "below_gate",
     "model_declined": "not_in_corpus",
     "step_limit": "step_limit",
     "deadline": "deadline",

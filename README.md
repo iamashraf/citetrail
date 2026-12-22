@@ -44,3 +44,10 @@ Contract v0.2 (DRAFT): `reports/contract-v0.2.openapi.yaml`, a copy in `tests/co
 The server code follows v0.1 until the provider work for v0.2 lands. v0.1 is still tested via `tests/contract-v0.1.openapi.yaml`.
 
 A query over `max_query_chars` (500) is a 422 `{"error":"invalid","field":"query"}`, not a `none`. That is the contract behaviour. The `none` reason `input_too_long` is used only by the navigator path (`backend.answer` called directly), never by `/v1/ground`.
+
+## Modes
+
+`mode` in `config.yaml` picks how the backend finds evidence. It is a config setting, not a request field, so contract v0.1 is unchanged.
+
+- `agent` (default): the model opens index and concept files over several calls.
+- `retrieve_first`: word search over the files the caller may see, then one model call that quotes a shown file word for word or declines. `retrieve_k` (default 4) sets how many files are searched in. Faster, but exact words only: a question that shares no word with the file ("penalty" for "fee") declines.
