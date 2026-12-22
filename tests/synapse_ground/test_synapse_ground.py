@@ -14,6 +14,7 @@ import os
 import shutil
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 import httpx
@@ -90,9 +91,12 @@ class Model:
     model = "fake"
 
     def __init__(self, script):
-        self.script, self.shown, self.fail = script, [], False
+        self.script, self.shown, self.fail, self.delay = script, [], False, 0.0
+        self.entered = threading.Event()  # set when a request reaches the model
 
     def chat(self, messages, json_mode=False, **opts):
+        self.entered.set()
+        time.sleep(self.delay)
         if self.fail:
             raise RuntimeError("model down")
         self.shown += [m["content"] for m in messages if m["role"] != "assistant"]
@@ -118,13 +122,27 @@ class Recording(Handler):
         return status
 
 
+class LongRetryAfter(Recording):
+    """citetrail's real 429 (its slots are full), with Retry-After 120 where it sends 1: to see
+    Synapse's 30 s cap. Only the header value differs."""
+
+    def _send(self, status, payload, headers=None):
+        if status == 429:
+            headers = {**(headers or {}), "Retry-After": "120"}
+        return super()._send(status, payload, headers)
+
+
 class Citetrail:
-    def __init__(self, bundle, script, requests, port=0, token=TOKEN):
+    def __init__(
+        self, bundle, script, requests, port=0, token=TOKEN, max_concurrency=2, handler=Recording
+    ):
         self.model = Model(script)
-        self.server = make_server(OKFBackend(bundle, self.model), token, "127.0.0.1", port, 2)
+        self.server = make_server(
+            OKFBackend(bundle, self.model), token, "127.0.0.1", port, max_concurrency
+        )
         self.server.seen = self.seen = []  # every valid, authorised /v1/ground body
         self.server.requests = requests  # (method, path, status) of every request, in order
-        self.server.RequestHandlerClass = Recording
+        self.server.RequestHandlerClass = handler
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
         threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True).start()
         self.index_version = bundle.index_version
@@ -178,7 +196,7 @@ class Rig:
         self.ct = Citetrail(bundle, script, self.requests, **kw)
         return self.ct
 
-    def start_synapse(self, token=TOKEN, mode=0o600, settings=None):
+    def start_synapse(self, token=TOKEN, mode=0o600, settings=None, env=None):
         tmp = self.tmp / "synapse"
         tmp.mkdir()
         token_file = tmp / "ground-token"
@@ -193,7 +211,7 @@ class Rig:
             "KNOWLEDGE_WITHDRAWN": str(tmp / "withdrawn"),
             "KNOWLEDGE_GROUND_URL": self.ct.url, "KNOWLEDGE_GROUND_TOKEN_FILE": str(token_file),
             "KNOWLEDGE_GROUND_FALLBACK": "none",
-        }  # fmt: skip
+        } | (env or {})  # fmt: skip
         if settings:
             (tmp / "settings.json").write_text(json.dumps(settings))
             env["KNOWLEDGE_SETTINGS"] = str(tmp / "settings.json")
@@ -210,6 +228,9 @@ class Rig:
         line = self.proc.stdout.readline()
         assert line, "the Synapse driver died: " + (self.tmp / "synapse/child.err").read_text()
         return json.loads(line)
+
+    def breaker(self) -> dict:
+        return self.ask(None, op="breaker")
 
     @property
     def hits(self) -> int:
@@ -252,9 +273,6 @@ def up(rig):
     return rig
 
 
-AGENT = "agent:general_help"  # the agent the driver's clients send by default
-
-
 def test_case_a_public_question_is_ok_with_a_namespaced_passage_from_a_public_doc(up):
     got = up.ask(PUBLIC_Q, op="client")["ok"]  # the worker's own client, which checks the shape
     assert got["status"] == "ok"
@@ -262,7 +280,8 @@ def test_case_a_public_question_is_ok_with_a_namespaced_passage_from_a_public_do
     assert p["passage_id"].startswith("citetrail:fees-cards@")
     assert "2.75%" in p["text"] and p["superseded_by"] is None
     (sent,) = up.ct.seen
-    assert set(sent["labels"]) == {"public", AGENT} and sent["max_items"] == 3  # top_k default
+    assert set(sent["labels"]) == {"public"} and sent["max_items"] == 3  # top_k default
+    # the client's agent header (general_help) names no label: only call state does
     assert sent["deadline_ms"] <= 2300 and "tags" not in sent
     assert up.count("GET", "/v1/capabilities", 200) == 1  # Synapse reads them before the first use
 
@@ -282,7 +301,7 @@ def test_case_c_verified_caller_gets_the_verified_passage(up):
     assert got["status"] == "ok"
     (p,) = got["passages"]
     assert p["audience"] == "verified" and STAFF_FIGURE in p["text"]
-    assert set(up.ct.seen[0]["labels"]) == {"public", "verified", AGENT}
+    assert set(up.ct.seen[0]["labels"]) == {"public", "verified"}
 
 
 def test_case_j_a_verified_answer_is_never_served_to_an_unverified_caller_from_the_cache(up):
@@ -300,20 +319,35 @@ class TestAgentScope:
         return rig
 
     def test_the_scoped_agent_reads_its_own_doc_and_others_do_not(self, scoped):
-        own = scoped.ask(SCOPED_Q, agent="lost_card")["json"]
+        own = scoped.ask(SCOPED_Q, state_agent="lost_card")["json"]
         assert own["status"] == "ok" and own["passages"][0]["passage_id"].startswith(
             "citetrail:scoped@"
         )
-        for agent in ("other_agent", "LOST_CARD"):  # the second is no valid label: shared scope
-            hidden = scoped.ask(SCOPED_Q, agent=agent)["json"]
+        for named in (
+            "other_agent",
+            "LOST_CARD",
+            None,
+        ):  # LOST_CARD is no valid label; None: no agent
+            hidden = scoped.ask(SCOPED_Q, state_agent=named)["json"]
             assert hidden["status"] == "not_in_context" and hidden["passages"] == []
-        for agent in ("lost_card", "other_agent"):  # the unscoped doc is open to every agent
-            assert scoped.ask(OPEN_Q, agent=agent)["json"]["status"] == "ok"
+        for named in ("lost_card", "other_agent"):  # the unscoped doc is open to every agent
+            assert scoped.ask(OPEN_Q, state_agent=named)["json"]["status"] == "ok"
+
+    def test_a_header_naming_the_agent_gets_no_scoped_doc_and_no_label(self, scoped):
+        """The agent label is access, so only call state may name it (the tree's newest edit; before
+        it the header X-Synapse-Agent could, to anyone holding a worker token)."""
+        got = scoped.ask(SCOPED_Q, agent="lost_card")["json"]  # header only, call state silent
+        assert got["status"] == "not_in_context" and got["passages"] == []
+        assert [set(s["labels"]) for s in scoped.ct.seen] == [{"public"}]
 
     def test_labels_sent_are_the_tier_plus_the_agents_own(self, scoped):
-        scoped.ask(SCOPED_Q, agent="lost_card")
-        scoped.ask(SCOPED_Q, agent="other_agent")
-        scoped.ask(SCOPED_Q, agent="LOST_CARD")
+        for named in (
+            "lost_card",
+            "other_agent",
+            "LOST_CARD",
+            None,
+        ):  # the last two: same key, one call
+            scoped.ask(SCOPED_Q, state_agent=named)
         assert [set(s["labels"]) for s in scoped.ct.seen] == [
             {"public", "agent:lost_card"}, {"public", "agent:other_agent"}, {"public"}
         ]  # fmt: skip
@@ -408,7 +442,7 @@ def test_case_j_other_labels_or_agent_miss(up):
     assert up.ask(PUBLIC_Q)["json"]["status"] == "ok" and up.hits == 1
     assert up.ask(PUBLIC_Q, call="v")["json"]["status"] == "ok" and up.hits == 2  # tier labels
     assert (
-        up.ask(PUBLIC_Q, agent="other_agent")["json"]["status"] == "ok" and up.hits == 3
+        up.ask(PUBLIC_Q, state_agent="other_agent")["json"]["status"] == "ok" and up.hits == 3
     )  # agent label
 
 
@@ -429,9 +463,17 @@ def test_case_j_a_different_top_k_misses(rig):
 class TestIndexVersionChange:
     @pytest.fixture
     def restarted(self, rig):
+        return self.restart(rig)
+
+    @pytest.fixture
+    def restarted_fast_caps(self, rig):
+        return self.restart(rig, {"DRIVER_CAPS_REFRESH_S": "0.5"})
+
+    @staticmethod
+    def restart(rig, env=None):
         """Q1 cached from server one; the bundle changes and it restarts on the same port."""
         first = rig.start_ct()
-        rig.start_synapse()
+        rig.start_synapse(env=env)
         assert rig.ask(PUBLIC_Q)["json"]["status"] == "ok"
         port = first.server.server_address[1]
         first.kill()
@@ -455,3 +497,139 @@ class TestIndexVersionChange:
     def test_desired_the_first_query_after_a_bundle_change_reaches_citetrail(self, restarted):
         restarted.ask(PUBLIC_Q)
         assert restarted.hits == restarted.mark + 1
+
+    def test_a_capabilities_refresh_ends_the_staleness_but_not_for_the_call_that_triggers_it(
+        self, restarted_fast_caps
+    ):
+        """The tree's newest edit: capabilities (with index_version) are re-read every
+        CAPS_REFRESH_S (5 s; 0.5 s in the child), cache hits included. Stale for a bounded time."""
+        r = restarted_fast_caps
+        caps = r.count("GET", "/v1/capabilities", 200)
+        time.sleep(0.7)  # the refresh is now due
+        assert (
+            r.ask(PUBLIC_Q)["json"]["status"] == "ok" and r.hits == r.mark
+        )  # still the OLD answer
+        time.sleep(0.3)  # the refresh it kicked off ran in the background
+        assert r.count("GET", "/v1/capabilities", 200) == caps + 1
+        assert r.ask(PUBLIC_Q)["json"]["status"] == "ok" and r.hits == r.mark + 1  # now a miss
+
+
+class TestBreakerHalfOpen:
+    """Synapse's cooldown is a module constant (10 s), so the child driver patches it to 2 s."""
+
+    COOLDOWN = 2.0
+
+    @pytest.fixture
+    def opened(self, rig):
+        """Three failures open the breaker; citetrail is restarted (healthy) while it is open."""
+        rig.start_ct()
+        rig.start_synapse(env={"DRIVER_BREAKER_COOLDOWN_S": str(self.COOLDOWN)})
+        rig.ct.model.fail = True
+        assert [rig.ask(f"question {i}")["status"] for i in range(3)] == [503] * 3
+        assert rig.hits == 3 and rig.breaker()["failures"] == 3
+        port = rig.ct.server.server_address[1]
+        rig.ct.kill()
+        rig.start_ct(Bundle(rig.tmp / "bundle"), port=port)
+        rig.mark = rig.hits
+        assert 0 < rig.breaker()["left"] <= self.COOLDOWN, "the machine was too slow for this test"
+        assert rig.ask(PUBLIC_Q)["status"] == 503 and rig.hits == rig.mark  # still closed off
+        return rig
+
+    def wait_out(self, rig):
+        time.sleep(max(0, rig.breaker()["left"]) + 0.2)
+
+    def test_after_the_cooldown_exactly_one_probe_reaches_citetrail_and_success_closes_it(
+        self, opened
+    ):
+        r = opened
+        self.wait_out(r)
+        r.ct.model.delay = 0.4  # keeps the probe in flight while the others arrive
+        out = r.ask(None, op="burst", queries=[PUBLIC_Q, PUBLIC_Q2, STAFF_Q, "another question"])
+        assert sorted(o["status"] for o in out) == [200, 503, 503, 503]
+        assert r.hits == r.mark + 1  # the probe, and only it
+        assert r.breaker()["failures"] == 0  # the probe answered: closed
+        r.ct.model.delay = 0
+        assert r.ask("fresh one")["status"] == 200 and r.ask("fresh two")["status"] == 200
+        assert r.hits == r.mark + 3  # closed: every new question goes through again
+
+    def test_a_failing_probe_reopens_it_for_a_whole_new_cooldown(self, opened):
+        r = opened
+        self.wait_out(r)
+        r.ct.model.fail = True
+        assert r.ask(PUBLIC_Q)["status"] == 503 and r.hits == r.mark + 1  # the probe failed
+        assert self.COOLDOWN - 1 < r.breaker()["left"] <= self.COOLDOWN  # a fresh cooldown
+        assert r.ask(PUBLIC_Q2)["status"] == 503 and r.hits == r.mark + 1  # shut again
+        r.ct.model.fail = False
+        self.wait_out(r)
+        assert r.ask(PUBLIC_Q2)["json"]["status"] == "ok" and r.hits == r.mark + 2  # next probe
+        assert r.breaker()["failures"] == 0
+
+
+def hold_the_only_slot(rig, seconds):
+    """One slow request straight to citetrail holds its only slot (two model calls this long)."""
+    rig.breaker()  # the child takes seconds to start: do that before the clock runs
+    rig.ct.model.delay = seconds
+    rig.ct.model.entered.clear()
+    t = threading.Thread(target=rig.ct.ground, args=(["public"], PUBLIC_Q2))
+    t.start()
+    assert rig.ct.model.entered.wait(5)
+    return t
+
+
+class Test429:
+    def test_busy_citetrail_is_503_at_once_and_the_breaker_keeps_to_retry_after_capped_at_30(
+        self, rig
+    ):
+        rig.start_ct(max_concurrency=1, handler=LongRetryAfter)  # sends Retry-After: 120
+        rig.start_synapse()
+        held = hold_the_only_slot(rig, 1.0)
+        t0 = time.monotonic()
+        got = rig.ask(PUBLIC_Q)
+        took = time.monotonic() - t0
+        b = rig.breaker()
+        held.join()
+        assert got == {"status": 503, "json": {"detail": "search unavailable"}}  # no fallback
+        assert took < 1.5, "Synapse waited instead of falling through"  # 120 s asked, no sleep
+        assert rig.count("POST", "/v1/ground", 429) == 1
+        assert "unavailable code=http_429" in rig.synapse_logs()
+        assert b["failures"] == 3 and 29 < b["left"] <= 30  # open, and 120 s was cut to 30
+        seen = len(rig.requests)  # the slot is free now, but the breaker holds
+        assert rig.ask(PUBLIC_Q)["status"] == 503 and len(rig.requests) == seen
+        assert "unavailable code=breaker_open" in rig.synapse_logs()
+
+    def test_with_citetrails_own_retry_after_of_1_the_breaker_lets_one_probe_through_after_it(
+        self, rig
+    ):
+        rig.start_ct(max_concurrency=1)
+        rig.start_synapse()
+        held = hold_the_only_slot(rig, 1.0)
+        assert rig.ask(PUBLIC_Q)["status"] == 503 and rig.count("POST", "/v1/ground", 429) == 1
+        left = rig.breaker()["left"]
+        assert 0 < left <= 1.0
+        assert rig.ask(PUBLIC_Q)["status"] == 503 and rig.count("POST", "/v1/ground", 429) == 1
+        held.join()
+        rig.ct.model.delay = 0
+        time.sleep(left + 0.2)
+        assert rig.ask(PUBLIC_Q)["json"]["status"] == "ok"  # the probe, answered
+        assert rig.breaker()["failures"] == 0
+
+
+def test_401_on_the_ground_path_after_capabilities_loaded_is_503_with_the_config_code(up, capsys):
+    rotated = "rotated-secret-token-5555555555"
+    assert up.ask(PUBLIC_Q)["json"]["status"] == "ok"
+    assert up.count("GET", "/v1/capabilities", 200) == 1
+    up.ct.server.token = rotated  # the server's token changes while Synapse still holds the old one
+    got = up.ask(PUBLIC_Q2)
+    assert got == {"status": 503, "json": {"detail": "search unavailable"}}  # never an answer
+    assert up.count("POST", "/v1/ground", 401) == 1
+    assert up.count("GET", "/v1/capabilities", 401) == 0  # the capabilities were not asked again
+    logs = up.synapse_logs()
+    assert "unavailable code=config_http_401" in logs
+    for secret in (TOKEN, rotated):
+        assert secret not in logs + capsys.readouterr().err + json.dumps(got)
+    # an answer cached before the rotation is still served (bounded staleness, as for an outage)
+    assert up.ask(PUBLIC_Q)["json"]["status"] == "ok"
+    up.ct.server.token = (
+        TOKEN  # the 401 was not cached: with the token back, the question is answered
+    )
+    assert up.ask(PUBLIC_Q2)["json"]["status"] == "ok"
