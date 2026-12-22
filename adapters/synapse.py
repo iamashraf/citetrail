@@ -108,7 +108,10 @@ class CitetrailBackend:
         cap = (caps.get("limits") or {}).get("max_items")
         self._max_items = cap if type(cap) is int and cap >= 1 else None
         self._nonempty = ((caps.get("limits") or {}).get("max_item_chars") or 0) > 0
-        self._seen = (caps.get("index_version") or "unknown", [])  # one swap: (version, passages)
+        self._seen: tuple[str, list] = (
+            caps.get("index_version") or "unknown",
+            [],
+        )  # one swap: (version, passages)
 
     @property
     def passages(self) -> list:

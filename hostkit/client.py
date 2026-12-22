@@ -17,6 +17,7 @@ import threading
 import time
 from dataclasses import dataclass
 from datetime import date
+from typing import Any
 from urllib.parse import urlsplit
 
 CONTRACT_MAJOR = "0"
@@ -146,8 +147,10 @@ def parse_response(raw: bytes, labels: set[str], allow_old: bool) -> Result:
         or not _str(provider.get("version"))
     ):
         raise _bad()
-    flags = [body.get(k, False) for k in ("degraded", "low_confidence")]
-    if not all(isinstance(f, bool) for f in flags) or not isinstance(body.get("evidence"), list):
+    degraded, low_confidence = body.get("degraded", False), body.get("low_confidence", False)
+    if not (isinstance(degraded, bool) and isinstance(low_confidence, bool)):
+        raise _bad()
+    if not isinstance(body.get("evidence"), list):
         raise _bad()
     reason = body.get("reason")
     if body["status"] == "none" and (not _str(reason) or body["evidence"]):
@@ -159,7 +162,7 @@ def parse_response(raw: bytes, labels: set[str], allow_old: bool) -> Result:
     evidence = tuple(_evidence(e, labels, allow_old) for e in body["evidence"])
     rid = body.get("request_id")
     return Result(
-        body["status"], reason, evidence, body["index_version"], provider, *flags,
+        body["status"], reason, evidence, body["index_version"], provider, degraded, low_confidence,
         rid if isinstance(rid, str) and len(rid) <= 128 else None,
     )  # fmt: skip
 
@@ -207,7 +210,8 @@ class GroundClient:
             ssl_context.load_cert_chain(cert, key)
             ssl_context.load_verify_locations(cafile=ca)
         self.ssl_context = ssl_context
-        self._parts, self.token, self.timeout_s = parts, token, timeout_s
+        self._parts, self._host = parts, parts.hostname
+        self.token, self.timeout_s = token, timeout_s
         self.max_body, self.clock = max_body, clock
         self.capabilities: dict | None = None
 
@@ -215,12 +219,13 @@ class GroundClient:
         self, method: str, path: str, body: bytes | None, timeout: float, extra: dict | None = None
     ) -> tuple[int, bytes]:
         parts = self._parts
+        conn: http.client.HTTPConnection
         if parts.scheme == "https":
             conn = http.client.HTTPSConnection(
-                parts.hostname, parts.port, timeout=timeout, context=self.ssl_context
+                self._host, parts.port, timeout=timeout, context=self.ssl_context
             )
         else:
-            conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=timeout)
+            conn = http.client.HTTPConnection(self._host, parts.port, timeout=timeout)
         # one wall-clock budget for connect, send and every read: a slow drip cannot outlast it
         end = time.monotonic() + timeout
         lock, expired = threading.Lock(), []
@@ -338,7 +343,7 @@ class GroundClient:
         if max_items is not None and cap:
             max_items = min(max_items, cap)  # a provider clamps too; the host never asks for more
         allowed = set(labels)
-        request = {"query": query, "labels": sorted(allowed)}
+        request: dict[str, Any] = {"query": query, "labels": sorted(allowed)}
         if max_items is not None:
             request["max_items"] = max_items
         if as_of is not None:

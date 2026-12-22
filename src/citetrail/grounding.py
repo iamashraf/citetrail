@@ -46,9 +46,10 @@ def check(
     if not text or not isinstance(sources, list) or not sources:
         return [], "uncited"
     paths = [find(s) if isinstance(s, str) else None for s in sources]
-    if any(p not in read for p in paths):
+    known = [p for p in paths if p is not None and p in read]
+    if len(known) != len(paths):
         return [], "uncited"
-    cited = [read[p] for p in dict.fromkeys(paths)]
+    cited = [read[p] for p in dict.fromkeys(known)]
     old = {edition_year(c) for c in cited if c.meta.get("status") == "deprecated"}
     if not years <= old or (past and not old):
         return [], "currency"

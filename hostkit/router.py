@@ -14,6 +14,7 @@ import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
+from typing import Any
 
 from hostkit.client import (
     ContractMismatch,
@@ -73,7 +74,7 @@ class Reply:
     result: Result | None
     provider: str | None  # who answered
     cacheable: bool
-    attempts: tuple[tuple[str, str], ...] = ()  # (provider, reason) for each one that failed
+    attempts: tuple[tuple[str, str | None], ...] = ()  # (provider, reason) for each one that failed
     reason: str | None = None  # why unavailable
 
 
@@ -202,7 +203,12 @@ class Router:
 
     def _shadow(self, p: dict, args: dict, deadline_ms: int) -> None:
         start = self.clock()
-        record = {"provider": p["name"], "status": "error", "reason": None, "ids": []}
+        record: dict[str, Any] = {
+            "provider": p["name"],
+            "status": "error",
+            "reason": None,
+            "ids": [],
+        }
         try:
             result = self._call(p, args, deadline_ms)
             record.update(
@@ -261,7 +267,7 @@ class Router:
             if p["role"] == "shadow":
                 self._start_shadow(p, args, deadline_ms)
         chain = [p for role in ("primary", "fallback") for p in scoped if p["role"] == role]
-        attempts: list[tuple[str, str]] = []
+        attempts: list[tuple[str, str | None]] = []
         for p in chain:
             left = math.ceil(deadline_ms - (self.clock() - start) * 1000)
             if left < 1:

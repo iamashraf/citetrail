@@ -5,8 +5,10 @@ import re
 import unicodedata
 from datetime import date
 from importlib.metadata import version
+from typing import Any, Protocol
 
 from citetrail import rails
+from citetrail.bundle import Bundle
 from citetrail.contract import KnowledgeBackend
 
 MAX_ITEMS = 5
@@ -51,9 +53,15 @@ def evidence_id(path: str, effective_date: str = "", span: int | None = None) ->
     return f"{PROVIDER['name']}:{clean}{date_part}" + (f"#s{span}" if span is not None else "")
 
 
-def ground(backend: KnowledgeBackend, request: dict, rail=rails.check) -> dict:
+class BundleBackend(KnowledgeBackend, Protocol):
+    """A knowledge backend that also exposes the bundle whose version it reports."""
+
+    bundle: Bundle
+
+
+def ground(backend: BundleBackend, request: dict, rail=rails.check) -> dict:
     """request is already validated. Raises KnowledgeUnavailable when the backend cannot run."""
-    response = {
+    response: dict[str, Any] = {
         "status": "none",
         "evidence": [],
         "index_version": backend.bundle.index_version,
