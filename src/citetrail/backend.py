@@ -2,14 +2,15 @@
 
 import json
 import re
+import time
 from datetime import UTC, date, datetime
 from pathlib import Path
 
 import httpx
 import yaml
 
-from citetrail import telemetry
-from citetrail.bundle import Bundle, Concept, edition_year, is_stale
+from citetrail import grounding, telemetry
+from citetrail.bundle import Bundle, Concept, is_stale
 from citetrail.contract import (
     REFUSAL,
     Answer,
@@ -18,7 +19,6 @@ from citetrail.contract import (
     KnowledgeUnavailable,
     Tier,
 )
-from citetrail.figures import figures
 from citetrail.llm import LLMClient, OllamaClient
 
 SYSTEM = """You answer a bank customer's question using only the knowledge files you open.
@@ -62,6 +62,10 @@ _PAST = re.compile(
 _YEAR = re.compile(r"(?<![£$€\d,.])\b(?:19|20)\d{2}\b(?![,.]\d)")
 
 
+# Audience labels each caller tier may read. A missing or unknown label is open to nobody.
+ALLOWED = {"unverified": frozenset({"public"}), "verified": frozenset({"public", "verified"})}
+MAX_QUESTION = 500  # same cap as the web page
+
 # A decline is accepted once this many documents are read, or after MAX_NUDGES requests.
 MIN_DOCUMENTS = 2
 MAX_NUDGES = 2
@@ -93,8 +97,10 @@ class OKFBackend:
     def _visible(self, concept: Concept, tier: Tier) -> bool:
         """Current enough to use, and open to this caller. A missing audience is not public."""
         meta = concept.meta
+        label = meta.get("x-synapse-audience")
         return (
-            (tier == "verified" or meta.get("x-synapse-audience") == "public")
+            isinstance(label, str)
+            and label in ALLOWED.get(tier, ())
             and meta.get("status", "stable") in ("stable", "deprecated", None, "")
             and not is_stale(meta.get("stale_after"), datetime.now(UTC))
         )
@@ -123,9 +129,8 @@ class OKFBackend:
         self, target: str, tier: Tier, past: bool, read: dict[str, Concept], trace: list[str]
     ) -> str:
         path = self._find(target, read)
-        # the target is model text; only a path that resolved to a bundle file is recorded
-        telemetry.record({"citetrail.path": path})
         if path in self.bundle.indexes:
+            telemetry.record({"citetrail.path": path})
             trace.append(f"opened {path}")
             listing = self._listing(self.bundle.indexes[path], path, tier)
             telemetry.record({"citetrail.offered": self._offered(listing, path)})
@@ -134,6 +139,8 @@ class OKFBackend:
         if not concept or not self._visible(concept, tier):
             trace.append(f"could not open {target}")
             return f"No such file: {target}"
+        # the target is model text; only a visible path that resolved to a bundle file is recorded
+        telemetry.record({"citetrail.path": path})
         note = ""
         if concept.meta.get("status") == "deprecated" and not past:
             newer = self.bundle.resolve(str(concept.meta.get("superseded_by", "")), path)
@@ -157,33 +164,14 @@ class OKFBackend:
             f"{concept.body}\nRelated:\n{related}"
         )
 
-    def _check(
-        self,
-        text: str,
-        sources: object,
-        read: dict[str, Concept],
-        years: set[int],
-        past: bool,
-    ) -> tuple[list[Concept], str | None]:
-        """The cited concepts, or the reason the answer must be replaced."""
-        if isinstance(sources, str):
-            sources = [sources]
-        if not text or not isinstance(sources, list) or not sources:
-            return [], "uncited"
-        paths = [self._find(s, read) if isinstance(s, str) else None for s in sources]
-        if any(p not in read for p in paths):
-            return [], "uncited"
-        cited = [read[p] for p in dict.fromkeys(paths)]
-        old = {edition_year(c) for c in cited if c.meta.get("status") == "deprecated"}
-        if not years <= old or (past and not old):
-            return [], "currency"
-        if not figures(text) <= set().union(*(figures(c.body) for c in cited)):
-            return [], "figures"
-        return cited, None
-
-    def answer(self, question: str, *, tier: Tier = "unverified") -> Answer:
+    def answer(
+        self, question: str, *, tier: Tier = "unverified", deadline_ms: int | None = None
+    ) -> Answer:
         with telemetry.span("knowledge.answer") as span:
-            result = self._answer(question, tier)
+            if len(question) > MAX_QUESTION:
+                result = Answer("replaced", REFUSAL, failures=["input_too_long"])
+            else:
+                result = self._answer(question, tier, deadline_ms)
             telemetry.record(
                 {
                     "citetrail.tier": tier,
@@ -195,7 +183,8 @@ class OKFBackend:
             )
             return result
 
-    def _answer(self, question: str, tier: Tier) -> Answer:
+    def _answer(self, question: str, tier: Tier, deadline_ms: int | None) -> Answer:
+        end = None if deadline_ms is None else time.monotonic() + deadline_ms / 1000
         today = self.today or date.today()
         years = past_years(question, today)
         past = bool(years) or bool(_PAST.search(question))
@@ -218,13 +207,28 @@ class OKFBackend:
 
         nudges = 0
         for _ in range(self.max_steps):
+            left = None if end is None else end - time.monotonic()
+            if left is not None and left <= 0:
+                return decline("deadline")
+            opts = {} if left is None else {"timeout": left}
             with telemetry.span("chat"):
                 try:
                     raw = self.llm.chat(
-                        messages, json_mode=True, tools=TOOLS, thinking=reasoning, temperature=0
+                        messages,
+                        json_mode=True,
+                        tools=TOOLS,
+                        thinking=reasoning,
+                        temperature=0,
+                        **opts,
                     )
+                except httpx.TimeoutException as err:
+                    if end is not None:
+                        return decline("deadline")
+                    raise KnowledgeUnavailable(f"model call failed: {err}") from err
                 except (httpx.HTTPError, ValueError, KeyError) as err:
                     raise KnowledgeUnavailable(f"model call failed: {err}") from err
+                if end is not None and time.monotonic() >= end:
+                    return decline("deadline")
                 try:
                     reply = json.loads(raw)
                     action = reply["action"]
@@ -236,7 +240,14 @@ class OKFBackend:
                 return decline("model_declined")
             if action == "answer":
                 text = str(reply.get("answer") or "").strip()
-                cited, reason = self._check(text, reply.get("sources"), read, years, past)
+                cited, reason = grounding.check(
+                    text,
+                    reply.get("sources"),
+                    read,
+                    years,
+                    past,
+                    lambda s: self._find(s, read),
+                )
                 if reason:
                     return decline(reason)
                 trace.append("answered from " + ", ".join(c.path for c in cited))

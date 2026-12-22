@@ -73,6 +73,13 @@ def test_spans_show_the_path_but_never_customer_or_model_text(tmp_path, spans):
     assert done[-1].attributes["citetrail.failures"] == ("uncited",)
 
 
+def test_a_hidden_document_path_is_not_recorded(tmp_path, spans):
+    hidden = "products/offers-existing-customer-loan-rates.md"
+    b = backend(tmp_path, [{"action": "open", "path": f"/{hidden}"}] + [{"action": "decline"}] * 3)
+    b.answer("loyalty rate?")
+    assert "offers-existing" not in everything(spans)
+
+
 def test_a_failed_model_call_is_marked_without_its_message(tmp_path, spans):
     with pytest.raises(KnowledgeUnavailable):
         backend(tmp_path, [500]).answer("fee?")

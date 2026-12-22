@@ -4,16 +4,14 @@ Replay over a saved eval report: python -m citetrail.checker reports/eval.json r
 """
 
 import json
-import re
 import sys
-import unicodedata
 from datetime import date
 from pathlib import Path
 from string import Template
 
 from citetrail.backend import load_config
-from citetrail.bundle import Bundle, Concept, edition_year
-from citetrail.figures import figures
+from citetrail.bundle import Bundle, Concept
+from citetrail.grounding import code_check
 from citetrail.llm import LLMClient, OllamaClient
 
 PROMPTS = Path(__file__).parents[2] / "prompts"
@@ -36,21 +34,6 @@ MATCH_TOOLS = _tool(
     other_organisation="boolean",
     accept="boolean",
 )
-# models retype hyphens and apostrophes with look-alike characters
-_LOOKALIKES = str.maketrans("\u2010\u2011\u2012\u2013\u2014\u2018\u2019\u201c\u201d", "-----''\"\"")
-
-
-def _norm(text: str) -> str:
-    """Ignore Markdown marks, table pipes and look-alikes; words and figures must match."""
-    text = unicodedata.normalize("NFKC", text).translate(_LOOKALIKES)
-    return " ".join(re.sub(r"[*_`|]", " ", text).split()).lower()
-
-
-def quoted_from(quote: str, cited: list[Concept]) -> bool:
-    """Every line of the quote is word for word in a cited file; table rules are skipped."""
-    lines = [n for line in quote.splitlines() if (n := _norm(line)).strip("-: ")]
-    bodies = [_norm(c.body) for c in cited]
-    return bool(lines) and all(len(n) >= 3 and any(n in b for b in bodies) for n in lines)
 
 
 def _ask(llm: LLMClient, name: str, tools: list[dict], **values: object) -> dict:
@@ -91,14 +74,6 @@ def check(
     if reply["accept"] is not True:
         return "rejected", quote
     return code_check(answer, quote, cited) or match(question, quote, cited, llm), quote
-
-
-def code_check(answer: str, quote: str, cited: list[Concept]) -> str | None:
-    if not quoted_from(quote, cited):
-        return "quote"
-    # an answer may name the year of the edition it cites
-    years = {("", str(y)) for c in cited if (y := edition_year(c))}
-    return None if figures(answer) <= figures(quote) | years else "figures"
 
 
 def replay(report: Path, out: Path, config: Path = Path("config.yaml")) -> None:

@@ -1,4 +1,6 @@
 import json
+import time
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 
@@ -83,10 +85,13 @@ def test_citing_nothing_read_declines(bundle, sources):
     assert a.failures == ["uncited"]
 
 
+@pytest.mark.xfail(
+    strict=False, reason="the quote and figure checks cannot tell which row a figure is from"
+)
 def test_known_limit_a_figure_from_the_wrong_row_passes(bundle):
     # £15 is the urgent card delivery charge, not the late payment fee (£12).
     a, _ = run(bundle, "late fee?", opened(CARDS), said("The late fee is £15.", CARDS))
-    assert not a.declined
+    assert a.declined
 
 
 def test_model_decline_bad_replies_and_step_limit(bundle):
@@ -174,6 +179,73 @@ def test_figures_keep_units_and_phone_numbers_whole():
     assert figures("£18") != figures("18 months")
     assert figures("call 020 7946 0199") == {("tel", "02079460199")}
     assert figures("one of our cards\n1. Open the app") == set()
+
+
+def _relabel(bundle, label):
+    """A copy of the bundle whose personal-loan concept has the given audience label."""
+    path = "products/personal-loan.md"
+    meta = {**bundle.concepts[path].meta}
+    meta.pop("x-synapse-audience", None) if label is None else meta.update(
+        {"x-synapse-audience": label}
+    )
+    other = Bundle.__new__(Bundle)
+    other.__dict__.update(bundle.__dict__)
+    other.concepts = {**bundle.concepts, path: replace(bundle.concepts[path], meta=meta)}
+    return other
+
+
+@pytest.mark.parametrize("label", ["staff", "", None, ["public"], "Public"])
+def test_a_missing_or_unknown_audience_is_open_to_nobody(bundle, label):
+    path = "/products/personal-loan.md"
+    other = _relabel(bundle, label)
+    for tier in ("unverified", "verified"):
+        replies = (opened(path), said("Yes.", path))
+        a, fake = run(other, "loan?", *replies, tier=tier)
+        assert fake.seen[1].startswith("No such file") and a.declined
+        assert "personal-loan" not in other_listing(other, tier)
+
+
+def other_listing(bundle, tier):
+    return OKFBackend(bundle, Fake())._listing(
+        bundle.indexes["products/index.md"], "products/index.md", tier
+    )
+
+
+def test_overlong_question_declines_without_calling_the_model(bundle):
+    a, fake = run(bundle, "q" * 501)
+    assert a.failures == ["input_too_long"] and not fake.seen
+    assert run(
+        bundle, "q" * 500, {"action": "decline"}, {"action": "decline"}, {"action": "decline"}
+    )[0].failures == ["model_declined"]
+
+
+class Slow(Fake):
+    def chat(self, messages, json_mode=False, **opts):
+        time.sleep(0.15)
+        return super().chat(messages, json_mode, **opts)
+
+
+def test_a_spent_deadline_declines_promptly(bundle):
+    backend = OKFBackend(bundle, Slow(opened(CARDS), said("£12", CARDS)), today=date(2026, 12, 3))
+    start = time.monotonic()
+    a = backend.answer("late fee?", deadline_ms=100)
+    assert a.failures == ["deadline"] and time.monotonic() - start < 0.2
+    assert backend.answer("late fee?", deadline_ms=0).failures == ["deadline"]
+
+
+def test_the_deadline_sets_the_http_timeout_and_a_timeout_declines(bundle):
+    timeouts = []
+
+    def handle(request):
+        timeouts.append(request.extensions["timeout"]["read"])
+        raise httpx.ReadTimeout("slow", request=request)
+
+    llm = OllamaClient("m", transport=httpx.MockTransport(handle))
+    a = OKFBackend(bundle, llm).answer("q", deadline_ms=2000)
+    assert a.failures == ["deadline"] and 0 < timeouts[0] <= 2
+    with pytest.raises(KnowledgeUnavailable):
+        OKFBackend(bundle, llm).answer("q")
+    assert timeouts[-1] == 600.0
 
 
 def test_model_failure_is_unavailable_not_a_decline(bundle):

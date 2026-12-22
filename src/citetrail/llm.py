@@ -36,6 +36,7 @@ class OllamaClient:
         json_mode: bool = False,
         tools: list[dict] | None = None,
         thinking: list[str] | None = None,
+        timeout: float | None = None,
         **opts: Any,
     ) -> str:
         body: dict[str, Any] = {
@@ -49,7 +50,9 @@ class OllamaClient:
             body["tools"] = tools
         elif json_mode:
             body["format"] = "json"
-        resp = self._http.post("/api/chat", json=body)
+        resp = self._http.post(
+            "/api/chat", json=body, timeout=self._http.timeout if timeout is None else timeout
+        )
         resp.raise_for_status()
         data = resp.json()
         telemetry.record(

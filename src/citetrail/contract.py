@@ -43,6 +43,9 @@ class Answer:
 
 
 class KnowledgeBackend(Protocol):
-    def answer(self, question: str, *, tier: Tier = "unverified") -> Answer:
-        """Raise KnowledgeUnavailable when the backend cannot run."""
+    def answer(
+        self, question: str, *, tier: Tier = "unverified", deadline_ms: int | None = None
+    ) -> Answer:
+        """Decline with reason "deadline" when deadline_ms is spent. Raise KnowledgeUnavailable
+        when the backend cannot run."""
         ...
