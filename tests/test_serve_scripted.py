@@ -26,7 +26,8 @@ def url(tmp_path_factory):
     token_file = tmp_path_factory.mktemp("tok") / "token"
     token_file.write_text(TOKEN + "\n")
     proc = subprocess.Popen(
-        [sys.executable, str(SCRIPT), "--port", "0", "--token-file", str(token_file)],
+        [sys.executable, str(SCRIPT), "--port", "0", "--token-file", str(token_file),
+         "--insecure-localhost"],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
     )  # fmt: skip
     try:
@@ -62,3 +63,46 @@ def test_no_token_refuses():
 def test_insecure_localhost_needs_a_loopback_host():
     r = run("--insecure-localhost", "--host", "0.0.0.0", "--port", "0")
     assert r.returncode == 2 and "refusing to start" in r.stderr
+
+
+def test_tls_flags_must_come_together_and_not_with_insecure(pki, tmp_path):
+    tok = tmp_path / "t"
+    tok.write_text(TOKEN)
+    base = ["--token-file", str(tok)]
+    r = run(*base, "--tls-cert", pki.server.crt)
+    assert r.returncode == 2 and "go together" in r.stderr
+    allf = ["--tls-cert", pki.server.crt, "--tls-key", pki.server.key, "--tls-client-ca", pki.ca]
+    r = run(*base, *allf, "--insecure-localhost")
+    assert r.returncode == 2 and "cannot be combined" in r.stderr
+    r = run(*base)
+    assert r.returncode == 2 and "mTLS is required" in r.stderr
+    r = run(*base, "--tls-cert", "/nope", "--tls-key", "/nope", "--tls-client-ca", "/nope")
+    assert r.returncode == 2 and "TLS files" in r.stderr
+
+
+def test_mtls_runner_serves_a_good_client_and_refuses_one_without_a_cert(pki, tmp_path):
+    import ssl
+
+    tok = tmp_path / "t"
+    tok.write_text(TOKEN)
+    proc = subprocess.Popen(
+        [sys.executable, str(SCRIPT), "--port", "0", "--token-file", str(tok),
+         "--tls-cert", pki.server.crt, "--tls-key", pki.server.key, "--tls-client-ca", pki.ca],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+    )  # fmt: skip
+    try:
+        base = proc.stdout.readline().strip()
+        assert base.startswith("https://")
+        good = ssl.create_default_context(cafile=pki.ca)
+        good.load_cert_chain(pki.client.crt, pki.client.key)
+        with httpx.Client(verify=good, trust_env=False, timeout=5) as c:
+            assert c.get(base + "/healthz").status_code == 200
+        bare = ssl.create_default_context(cafile=pki.ca)
+        with (
+            httpx.Client(verify=bare, trust_env=False, timeout=5) as c,
+            pytest.raises(httpx.HTTPError),
+        ):
+            c.get(base + "/healthz")
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
