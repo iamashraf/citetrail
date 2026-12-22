@@ -1,9 +1,11 @@
 """Build an OKF v0.3 bundle from the bank's Markdown documents, and load one."""
 
 import hashlib
+import os
 import posixpath
 import re
 import shutil
+import uuid
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -81,8 +83,8 @@ def _entry(title: str, path: str, description: str) -> str:
     return f"* [{title}](/{path}) - {description}\n"
 
 
-def build(source: Path, out: Path) -> int:
-    """Write one concept per source document that has front matter. Returns the concept count."""
+def _render(source: Path, out: Path) -> int:
+    """Write one concept per source document that has front matter into the empty dir out."""
     docs = {}
     for src in sorted(source.glob("*.md")):
         meta, body = split_front_matter(_read(src))
@@ -103,17 +105,12 @@ def build(source: Path, out: Path) -> int:
             description += f" Sections: {headings}."
         docs[src.stem] = (f"{section}/{src.name}", kind, title, description, meta, body)
 
-    if out.exists() and any(out.iterdir()):
-        index = out / "index.md"
-        if not index.exists() or "okf_version" not in split_front_matter(_read(index))[0]:
-            raise ValueError(f"{out} is not empty and is not a bundle; refusing to replace it")
-        shutil.rmtree(out)
-
     tags = {s: re.findall(r"[^,\s]+", str(d[4].get("tags", ""))) for s, d in docs.items()}
     for stem, (path, kind, title, description, meta, body) in docs.items():
         newer = meta.get("superseded_by")
         front = {"type": kind, "title": title, "description": description, "tags": tags[stem]}
         front["status"] = "deprecated" if newer else "stable"
+        newer = newer if newer in docs else None  # a withdrawn successor: deprecated, no successor
         if newer:
             front["superseded_by"] = "/" + docs[newer][0]
         # No `verified` or `stale_after`: the sources give neither, and the spec says do not invent.
@@ -153,6 +150,63 @@ def build(source: Path, out: Path) -> int:
     entries = "".join(_entry(s.title(), f"{s}/index.md", d) for s, d in SECTIONS.items())
     _write(out / "index.md", _front(root) + "# Sections\n\n" + entries)
     return len(docs)
+
+
+def _versions(out: Path) -> list[Path]:
+    return [
+        p for p in out.parent.glob(f"{out.name}.*") if re.fullmatch(r"[0-9a-f]{64}", p.suffix[1:])
+    ]
+
+
+def _point(out: Path, final: Path) -> None:
+    """Make out a symlink to final. One os.replace: a reader sees the old or the new bundle."""
+    if out.exists() and not out.is_symlink():  # a plain directory from before: keep it as a version
+        if not any(out.iterdir()):
+            out.rmdir()
+        elif (kept := out.parent / f"{out.name}.{Bundle(out).index_version}").exists():
+            shutil.rmtree(out)  # the new bundle has the same content
+        else:
+            os.replace(out, kept)
+    link = out.parent / f"{out.name}.link-{uuid.uuid4().hex}"
+    os.symlink(final.name, link)
+    os.replace(link, out)
+
+
+def sweep(out: Path) -> None:
+    """Remove what a crashed build left behind. The caller holds the source lock."""
+    for stray in (*out.parent.glob(f"{out.name}.tmp-*"), *out.parent.glob(f"{out.name}.link-*")):
+        shutil.rmtree(stray, ignore_errors=True) if stray.is_dir() else stray.unlink(
+            missing_ok=True
+        )
+
+
+def build(source: Path, out: Path) -> int:
+    """Build into a temp sibling, load-check it, then swap the out symlink to bundle.<version>.
+
+    A failure at any step leaves the bundle out points at untouched. Returns the concept count.
+    """
+    if out.exists() and not out.is_symlink() and any(out.iterdir()):
+        index = out / "index.md"
+        if not index.exists() or "okf_version" not in split_front_matter(_read(index))[0]:
+            raise ValueError(f"{out} is not empty and is not a bundle; refusing to replace it")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    sweep(out)
+    tmp = out.parent / f"{out.name}.tmp-{uuid.uuid4().hex}"
+    try:
+        count = _render(source, tmp)
+        final = out.parent / f"{out.name}.{Bundle(tmp).index_version}"  # the load check
+        if final.exists():  # same content as a version already on disk
+            shutil.rmtree(tmp)
+        else:
+            os.replace(tmp, final)
+        _point(out, final)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    for old in _versions(out):
+        if old != final:
+            shutil.rmtree(old, ignore_errors=True)
+    return count
 
 
 class Bundle:

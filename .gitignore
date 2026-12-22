@@ -1,6 +1,7 @@
 .venv/
 __pycache__/
-/bundle/
+/bundle
+/bundle.*
 /reports/
 /graphify-out/
 /.claude/
