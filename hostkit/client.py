@@ -11,6 +11,7 @@ import json
 import math
 import re
 import socket
+import ssl
 import threading
 import time
 from dataclasses import dataclass
@@ -162,11 +163,24 @@ def parse_capabilities(raw: bytes) -> dict:
 class GroundClient:
     def __init__(
         self, url: str, token: str | None, timeout_s: float = 5.0, max_body: int = MAX_BODY_BYTES,
-        clock=time.monotonic,
+        clock=time.monotonic, ssl_context: ssl.SSLContext | None = None,
+        cert_files: tuple[str, str, str] | None = None,
     ):  # fmt: skip
+        """https needs mutual TLS: pass ssl_context, or cert_files=(client cert, client key, CA)."""
         parts = urlsplit(url)
         if parts.scheme not in ("http", "https") or not parts.hostname:
             raise ValueError("url must be http(s)://host[:port]")
+        if ssl_context is not None and cert_files is not None:
+            raise ValueError("pass ssl_context or cert_files, not both")
+        if (ssl_context or cert_files) and parts.scheme != "https":
+            raise ValueError("a TLS context needs an https url")
+        if cert_files is not None:
+            cert, key, ca = cert_files
+            ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ssl_context.minimum_version = ssl.TLSVersion.TLSv1_2
+            ssl_context.load_cert_chain(cert, key)
+            ssl_context.load_verify_locations(cafile=ca)
+        self.ssl_context = ssl_context
         self._parts, self.token, self.timeout_s = parts, token, timeout_s
         self.max_body, self.clock = max_body, clock
         self.capabilities: dict | None = None
@@ -175,10 +189,14 @@ class GroundClient:
         self, method: str, path: str, body: bytes | None, timeout: float
     ) -> tuple[int, bytes]:
         parts = self._parts
-        cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+        if parts.scheme == "https":
+            conn = http.client.HTTPSConnection(
+                parts.hostname, parts.port, timeout=timeout, context=self.ssl_context
+            )
+        else:
+            conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=timeout)
         # one wall-clock budget for connect, send and every read: a slow drip cannot outlast it
         end = time.monotonic() + timeout
-        conn = cls(parts.hostname, parts.port, timeout=timeout)
         lock, expired = threading.Lock(), []
 
         def expire():  # wakes a read that is blocked on a drip
@@ -201,6 +219,8 @@ class GroundClient:
                 conn.connect()
             except TimeoutError:
                 raise _bad("timeout") from None
+            except ssl.SSLError:  # untrusted server certificate, or the handshake was refused
+                raise _bad("tls") from None
             except OSError:
                 raise _ConnectError from None
             with lock:
@@ -218,6 +238,8 @@ class GroundClient:
             return resp.status, data
         except TimeoutError:
             raise _bad("timeout") from None
+        except ssl.SSLError:  # TLS 1.3: a refused client cert shows up on first read
+            raise _bad("tls") from None
         except OSError, http.client.HTTPException:
             raise _bad("timeout" if expired else "transport") from None
         finally:

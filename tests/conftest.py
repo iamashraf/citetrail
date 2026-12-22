@@ -109,6 +109,13 @@ def said(text, *sources):
     return {"action": "answer", "answer": text, "sources": list(sources)}
 
 
+@pytest.fixture(scope="session")
+def pki(tmp_path_factory):
+    from pki import make_pki
+
+    return make_pki(tmp_path_factory.mktemp("pki"))
+
+
 @pytest.fixture
 def backend_for(make_bundle):
     def make(llm, extra=None):

@@ -5,6 +5,7 @@ Standard library only. No response or log line holds a question, a path or excep
 
 import hmac
 import json
+import ssl
 import sys
 import threading
 import time
@@ -92,6 +93,16 @@ def validate(body: object) -> dict:
     }
 
 
+def tls_context(cert: str, key: str, client_ca: str) -> ssl.SSLContext:
+    """Mutual TLS: a client without a certificate from client_ca fails the handshake."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.load_cert_chain(cert, key)
+    ctx.load_verify_locations(cafile=client_ca)
+    return ctx
+
+
 def capabilities(backend: KnowledgeBackend, max_concurrency: int) -> dict:
     concepts = backend.bundle.concepts.values()
     return {
@@ -141,6 +152,12 @@ def ready(server) -> bool:
 
 class Handler(BaseHTTPRequestHandler):
     timeout = 30  # a stalled client frees its thread
+
+    def setup(self):
+        if self.server.tls:  # the handshake runs here, in the request thread: a stalled peer
+            self.request.settimeout(self.timeout)  # cannot block accept, and a failure never
+            self.request.do_handshake()  # reaches a route
+        super().setup()
 
     def log_message(self, format, *args):  # noqa: A002
         """Silent: the default writes the request line, and error lines can echo input."""
@@ -222,17 +239,35 @@ class Handler(BaseHTTPRequestHandler):
     do_GET = do_POST = do_HEAD = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _handle
 
 
+class _Server(ThreadingHTTPServer):
+    tls: ssl.SSLContext | None = None
+
+    def get_request(self):
+        conn, addr = self.socket.accept()
+        if self.tls:
+            conn = self.tls.wrap_socket(conn, server_side=True, do_handshake_on_connect=False)
+        return conn, addr
+
+    def handle_error(self, request, client_address):
+        # the default prints a traceback and the peer address; a handshake failure is routine
+        print(f"connection failed: {type(sys.exception()).__name__}", file=sys.stderr)
+
+
 def make_server(
     backend: KnowledgeBackend,
     token: str | None,
     host: str = HOST,
     port: int = 0,
     max_concurrency: int = 2,
+    tls: ssl.SSLContext | None = None,
 ) -> ThreadingHTTPServer:
-    """No token is allowed only on a loopback address."""
+    """No token is allowed only on a loopback address, and never with TLS (the second factor)."""
+    if tls is not None and token is None:
+        raise ValueError("mutual TLS needs a bearer token as the second factor")
     if token is None and host not in LOOPBACK:
         raise ValueError("a server without a token may only listen on a loopback address")
-    server = ThreadingHTTPServer((host, port), Handler)
+    server = _Server((host, port), Handler)
+    server.tls = tls
     server.backend, server.token = backend, token
     server.slots = threading.BoundedSemaphore(max_concurrency)
     server.capabilities = capabilities(backend, max_concurrency)
