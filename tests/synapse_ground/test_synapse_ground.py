@@ -6,7 +6,7 @@ built in tmp. Nothing needs a GPU or Ollama. Synapse is read-only: bytecode, cwd
 path go to tmp, and a session fixture checks the worktree's git state before and after.
 
 Tests named test_finding_* pin what Synapse and citetrail actually do where that is a gap or a
-disagreement. They do not claim it is right; the desired behaviour is a strict xfail beside them.
+disagreement. They do not claim it is right; Synapse is not changed from here.
 """
 
 import json
@@ -456,11 +456,6 @@ class TestIndexVersionChange:
         assert r.ask(PUBLIC_Q)["json"]["status"] == "ok" and r.hits == r.mark  # stale, from cache
         assert r.ask(PUBLIC_Q2)["json"]["status"] == "ok" and r.hits == r.mark + 1  # learns it
         assert r.ask(PUBLIC_Q)["json"]["status"] == "ok" and r.hits == r.mark + 2  # now a miss
-
-    @pytest.mark.xfail(strict=True, reason="the version is learned only from a provider reply")
-    def test_desired_the_first_query_after_a_bundle_change_reaches_citetrail(self, restarted):
-        restarted.ask(PUBLIC_Q)
-        assert restarted.hits == restarted.mark + 1
 
     def test_a_capabilities_refresh_ends_the_staleness_but_not_for_the_call_that_triggers_it(
         self, restarted_fast_caps

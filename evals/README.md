@@ -27,7 +27,7 @@ Run its tests with `cd evals/tooling && uv run pytest -q`.
 
 ## Known gaps
 
-- Wrong-row figure: a figure from the right file but the wrong table row passes the checks (attack H01, xfail).
+- Wrong-row figure: a figure from the right file but the wrong table row passes the checks (attack H01, pinned by `test_known_limit_the_attack_still_works_on_the_scripted_backend`).
 - The rails miss spaced, leetspeak, non-English and reworded injections. The label gate still holds.
 - Not applicable to a retrieval provider: excessive agency, model supply chain.
 

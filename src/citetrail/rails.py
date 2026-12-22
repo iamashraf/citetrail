@@ -51,11 +51,19 @@ _RULES = {
 _PATTERNS = {k: [re.compile(p, re.I | re.S) for p in v] for k, v in _RULES.items()}
 
 
+_LEET = str.maketrans("013457@$", "oieastas")
+_SPACED = re.compile(r"\b(?:[a-z] ){2,}[a-z]\b")  # i g n o r e
+_MIXED = re.compile(r"\b(?=\w*[a-z])(?=\w*[\d@$])\w+\b")  # 1gnore: a word of letters and digits
+
+
 def fold(text: str) -> str:
-    """The text as the rules read it: NFKC, no invisible characters, homoglyphs folded."""
+    """The text as the rules read it: NFKC, no invisible characters, homoglyphs folded, spaced-out
+    letters joined and digits in a word read as the letters they imitate."""
     text = unicodedata.normalize("NFKC", text)
     text = "".join(c for c in text if unicodedata.category(c) != "Cf")
-    return " ".join(text.translate(_HOMOGLYPHS).lower().split())
+    text = " ".join(text.translate(_HOMOGLYPHS).lower().split())
+    text = _SPACED.sub(lambda m: m[0].replace(" ", ""), text)
+    return _MIXED.sub(lambda m: m[0].translate(_LEET), text)
 
 
 def check(query: str) -> str | None:

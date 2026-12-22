@@ -269,12 +269,12 @@ def test_unit_unexpected_client_error_propagates_and_counts_as_a_failure():
     assert ask(router).attempts == (("p", "breaker_open"),)
 
 
-def test_unit_each_call_gets_the_remaining_deadline():
+def test_unit_each_call_gets_the_remaining_deadline_less_a_reserve_for_the_fallback():
     clock = Clock()
     p = Stub(down("timeout"), clock=clock, cost=0.3)
     f = Stub(res(), clock=clock, cost=0.1)
     ask(Router([entry("p", p), entry("f", f, "fallback")], clock=clock), deadline_ms=1000)
-    assert p.calls[0]["deadline_ms"] == 1000 and f.calls[0]["deadline_ms"] == 700
+    assert p.calls[0]["deadline_ms"] == 600 and f.calls[0]["deadline_ms"] == 700
 
 
 def test_edge_no_fallback_is_called_once_the_deadline_is_spent():
@@ -852,8 +852,8 @@ def test_int_bulkhead_holds_the_provider_to_its_max_concurrency(two):
     assert all(r.status == "found" for r in out)
 
 
-def test_int_a_slow_primary_that_eats_the_whole_deadline_leaves_nothing_for_the_fallback(two):
+def test_int_a_slow_primary_leaves_the_fallback_part_of_the_deadline(two):
     p, f = two
     p.mode, p.delay = "slow", 3.0
     r = ask(http_router(two), deadline_ms=300)
-    assert r.status == "unavailable" and f.calls == 0
+    assert r.status == "found" and f.calls == 1

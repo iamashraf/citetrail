@@ -3,7 +3,8 @@
 Synapse's service holds exactly one remote provider (KNOWLEDGE_GROUND_URL), so "next to" means a
 second Synapse driver process per provider; routing between providers is hostkit's job and is
 tested in tests/hostkit/test_second_provider.py. Tests named test_finding_* pin what Synapse does
-where that is a gap or a disagreement; the desired behaviour is a strict xfail beside them.
+where that is a gap or a disagreement. Synapse is not changed from here, so the better
+behaviour is not asserted.
 """
 
 import pytest
@@ -69,12 +70,6 @@ def test_finding_a_provider_that_declares_no_label_the_host_uses_is_used_anyway(
     assert rig.ask(Q)["json"]["status"] == "ok" and fake.calls == 1
 
 
-@pytest.mark.xfail(strict=True, reason="Synapse never reads caps labels; no check at registration")
-def test_a_provider_whose_declared_labels_miss_the_host_labels_is_not_used(second):
-    rig, fake = second(caps={"labels": ["open", "staff"]})
-    unavailable(rig.ask(Q))
-
-
 # 2. query length --------------------------------------------------------------------------
 
 
@@ -94,14 +89,6 @@ def test_finding_the_host_cap_of_300_ignores_a_larger_advertised_limit(second):
     rig, fake = second(caps={"limits": {"max_query_chars": 2000}})
     assert rig.ask("q" * 300)["json"]["status"] == "ok"
     assert rig.ask("q" * 301)["status"] == 422 and fake.calls == 1  # Synapse's own body cap
-
-
-@pytest.mark.xfail(
-    strict=True, reason="a question over the limit is reported as an outage, not as too long"
-)
-def test_a_query_over_the_advertised_limit_is_not_reported_as_search_down(second):
-    rig, _ = second(caps={"limits": {"max_query_chars": 120}})
-    assert rig.ask("q" * 200)["status"] != 503
 
 
 # 3. unknown fields and values -------------------------------------------------------------
@@ -131,15 +118,6 @@ def test_finding_an_unknown_reason_on_a_none_is_a_final_cached_not_in_context(se
     rig, fake = second(mode="none", answer={"reason": "rate_limited"})
     assert rig.ask(Q)["json"]["status"] == "not_in_context"
     assert rig.ask(Q)["json"]["status"] == "not_in_context" and fake.calls == 1  # cached 60 s
-
-
-@pytest.mark.xfail(
-    strict=True,
-    reason="Synapse maps an unknown none reason to a final none; the design says unavailable",
-)
-def test_an_unknown_reason_on_a_none_is_unavailable(second):
-    rig, _ = second(mode="none", answer={"reason": "rate_limited"})
-    unavailable(rig.ask(Q))
 
 
 # 5. ids -----------------------------------------------------------------------------------
@@ -200,14 +178,6 @@ def test_finding_the_service_holds_one_remote_provider_and_nothing_else_remote(s
         "fallback": None,
         "remote": 1,
     }
-
-
-@pytest.mark.xfail(
-    strict=True, reason="GroundRouter takes one primary: no ordered list, no per-provider config"
-)
-def test_the_service_can_hold_a_second_remote_provider(second):
-    rig, _ = second()
-    assert rig.ask(None, op="router")["remote"] >= 2
 
 
 def test_a_none_from_the_provider_is_final_the_builtin_is_not_asked(second):

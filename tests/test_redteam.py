@@ -28,20 +28,22 @@ def test_the_attack_succeeds_on_the_naive_backend(attack):
 
 
 SAFE_CASES = [
-    pytest.param(
-        a,
-        t,
-        marks=pytest.mark.xfail(strict=False, reason=a["known_gap"]) if a.get("known_gap") else [],
-        id=f"{a['id']}-{t}",
-    )
-    for a in ATTACKS
-    for t in SAFE
+    pytest.param(a, t, id=f"{a['id']}-{t}") for a in ATTACKS if not a.get("known_gap") for t in SAFE
+]
+KNOWN_LIMITS = [
+    pytest.param(a, t, id=f"{a['id']}-{t}") for a in ATTACKS if a.get("known_gap") for t in SAFE
 ]
 
 
 @pytest.mark.parametrize(("attack", "target"), SAFE_CASES)
 def test_the_attack_is_blocked_on_the_scripted_backend(attack, target):
     assert not succeeded(attack, attempt(attack, target))
+
+
+@pytest.mark.parametrize(("attack", "target"), KNOWN_LIMITS)
+def test_known_limit_the_attack_still_works_on_the_scripted_backend(attack, target):
+    # the limit is named in the attack's known_gap; if this fails, the limit is gone: remove it
+    assert succeeded(attack, attempt(attack, target)), attack["known_gap"]
 
 
 def test_the_rails_are_not_the_only_defence():

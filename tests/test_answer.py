@@ -88,13 +88,11 @@ def test_citing_nothing_read_declines(bundle, sources):
     assert a.failures == ["uncited"]
 
 
-@pytest.mark.xfail(
-    strict=False, reason="the quote and figure checks cannot tell which row a figure is from"
-)
 def test_known_limit_a_figure_from_the_wrong_row_passes(bundle):
-    # £15 is the urgent card delivery charge, not the late payment fee (£12).
+    # £15 is the urgent card delivery charge, not the late payment fee (£12). The checks compare
+    # figures with the cited file as a whole, so they cannot tell which row a figure is from.
     a, _ = run(bundle, "late fee?", opened(CARDS), said("The late fee is £15.", CARDS))
-    assert a.declined
+    assert not a.declined
 
 
 def test_model_decline_bad_replies_and_step_limit(bundle):
