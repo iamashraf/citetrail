@@ -26,3 +26,5 @@ curl -s -H "Authorization: Bearer $CITETRAIL_TOKEN" -H "Content-Type: applicatio
 ```
 
 Also `GET /v1/capabilities`, `/healthz`, `/readyz`. A model failure is a fixed 503, never `none`.
+
+A query over `max_query_chars` (500) is a 422 `{"error":"invalid","field":"query"}`, not a `none`. That is the contract behaviour. The `none` reason `input_too_long` is used only by the navigator path (`backend.answer` called directly), never by `/v1/ground`.

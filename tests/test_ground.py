@@ -326,3 +326,27 @@ def test_int_synapse_labels_are_public_and_verified_and_nothing_else(synapse):
         frozenset({"public"}),
         frozenset({"verified"}),
     }
+
+
+SCOPED = {
+    "scoped": (
+        'x-synapse-labels: [public, "agent:x"]\nx-synapse-effective_date: "2026-01-01"',
+        "# Scoped\n\nSCOPEDCANARY fee £9.\n",
+    )
+}
+
+
+def test_int_agent_scoped_doc_needs_the_agent_label(backend_for):
+    path = "/docs/scoped.md"
+
+    def ask(labels):
+        llm = Scripted(opened(path), said("£9", path))
+        return ground(backend_for(llm, SCOPED), {**REQ, "labels": labels}), llm
+
+    r, llm = ask(["public"])
+    assert r["status"] == "none" and r["evidence"] == []
+    assert all("SCOPEDCANARY" not in s for s in llm.shown)
+    r, _ = ask(["public", "agent:y"])  # another agent's label grants nothing
+    assert r["status"] == "none"
+    r, _ = ask(["public", "agent:x"])
+    assert r["status"] == "found" and r["evidence"][0]["labels"] == ["agent:x", "public"]
