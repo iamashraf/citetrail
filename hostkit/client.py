@@ -10,6 +10,7 @@ import http.client
 import json
 import math
 import re
+import secrets
 import socket
 import threading
 import time
@@ -20,20 +21,20 @@ from urllib.parse import urlsplit
 CONTRACT_MAJOR = "0"
 MAX_BODY_BYTES = 1 << 20  # a larger response is an outage, not an answer
 GRACE_S = 0.1  # a provider declines "deadline" at deadline_ms; let that reply arrive
-REASONS = frozenset({
-    "not_in_corpus", "below_gate", "deadline", "step_limit", "input_too_long", "refused",
-    "unanchored",
-})  # fmt: skip
+FINAL = frozenset({"not_in_corpus", "below_gate", "refused", "unanchored", "input_too_long"})
 TRANSIENT = frozenset({"deadline", "step_limit"})  # a none that says nothing about the corpus
 UNAVAILABLE_4XX = frozenset({408, 429})
+ID_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}:[A-Za-z0-9._:@#/-]{1,200}")
+TRACEPARENT_RE = re.compile(r"[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}")
+MAX_RETRY_AFTER_S = 60.0  # a provider cannot park itself for longer than this
 
 
 class ProviderUnavailable(Exception):
     """5xx, 429, timeout, transport error or a reply that breaks the contract. Never a "none"."""
 
-    def __init__(self, reason: str):
+    def __init__(self, reason: str, retry_after_s: float | None = None):
         super().__init__(reason)
-        self.reason = reason
+        self.reason, self.retry_after_s = reason, retry_after_s
 
 
 class ProviderRejected(Exception):
@@ -52,6 +53,16 @@ class _ConnectError(Exception):
     pass
 
 
+class _Resp(tuple):
+    """(status, body) that also carries the Retry-After header, so it still unpacks as a pair."""
+
+    retry_after: float | None = None
+
+
+def new_traceparent() -> str:
+    return f"00-{secrets.token_hex(16)}-{secrets.token_hex(8)}-01"
+
+
 @dataclass(frozen=True)
 class Result:
     status: str  # found | none
@@ -61,10 +72,17 @@ class Result:
     provider: dict
     degraded: bool = False
     low_confidence: bool = False
+    request_id: str | None = None
+
+    @property
+    def transient(self) -> bool:
+        """A none that is not a verdict on the corpus: routing treats it as unavailable."""
+        return self.status == "none" and (self.degraded or self.reason in TRANSIENT)
 
     @property
     def cacheable(self) -> bool:
-        return not self.degraded and self.reason not in TRANSIENT
+        # an unknown reason is a final none, but never cached
+        return not self.degraded and (self.status == "found" or self.reason in FINAL)
 
 
 def _bad(reason: str = "schema") -> ProviderUnavailable:
@@ -82,6 +100,8 @@ def _strs(value: object) -> bool:
 def _evidence(item: object, labels: set[str], allow_old: bool) -> dict:
     if not isinstance(item, dict) or not all(_str(item.get(k)) for k in ("id", "text", "sha256")):
         raise _bad()
+    if not ID_RE.fullmatch(item["id"]):
+        raise _bad("id")
     if not _str(item.get("document_id")) or not _strs(item.get("labels")):
         raise _bad()
     for key in ("title", "heading_path"):
@@ -129,14 +149,18 @@ def parse_response(raw: bytes, labels: set[str], allow_old: bool) -> Result:
     if not all(isinstance(f, bool) for f in flags) or not isinstance(body.get("evidence"), list):
         raise _bad()
     reason = body.get("reason")
-    if body["status"] == "none" and (reason not in REASONS or body["evidence"]):
-        raise _bad()  # a none names its reason and carries no evidence
+    if body["status"] == "none" and (not _str(reason) or body["evidence"]):
+        raise _bad()  # a none names its reason (unknown is final) and has no evidence
     if body["status"] == "found" and not body["evidence"]:
         raise _bad()  # found with nothing to quote
-    if reason is not None and reason not in REASONS:
+    if reason is not None and not isinstance(reason, str):
         raise _bad()
     evidence = tuple(_evidence(e, labels, allow_old) for e in body["evidence"])
-    return Result(body["status"], reason, evidence, body["index_version"], provider, *flags)
+    rid = body.get("request_id")
+    return Result(
+        body["status"], reason, evidence, body["index_version"], provider, *flags,
+        rid if isinstance(rid, str) and len(rid) <= 128 else None,
+    )  # fmt: skip
 
 
 def parse_capabilities(raw: bytes) -> dict:
@@ -154,6 +178,8 @@ def parse_capabilities(raw: bytes) -> dict:
         or not _strs(caps.get("labels"))
         or not isinstance(caps.get("limits"), dict)
         or not isinstance(caps.get("provider"), dict)
+        or not _str(caps.get("index_version"))
+        or not isinstance(caps.get("supports"), dict)
     ):
         raise ContractMismatch("capabilities incomplete")
     return caps
@@ -172,7 +198,7 @@ class GroundClient:
         self.capabilities: dict | None = None
 
     def _send(
-        self, method: str, path: str, body: bytes | None, timeout: float
+        self, method: str, path: str, body: bytes | None, timeout: float, extra: dict | None = None
     ) -> tuple[int, bytes]:
         parts = self._parts
         cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
@@ -191,7 +217,7 @@ class GroundClient:
         watchdog = threading.Timer(timeout, expire)
         watchdog.daemon = True
         watchdog.start()
-        headers = {"Accept": "application/json"}
+        headers = {"Accept": "application/json", **(extra or {})}
         if self.token is not None:
             headers["Authorization"] = f"Bearer {self.token}"
         if body is not None:
@@ -215,7 +241,11 @@ class GroundClient:
             data = resp.read(self.max_body + 1)
             if len(data) > self.max_body:
                 raise _bad("oversize")
-            return resp.status, data
+            out = _Resp((resp.status, data))
+            retry = resp.getheader("Retry-After", "")
+            if retry.isdigit():
+                out.retry_after = min(int(retry), MAX_RETRY_AFTER_S)
+            return out
         except TimeoutError:
             raise _bad("timeout") from None
         except OSError, http.client.HTTPException:
@@ -224,20 +254,35 @@ class GroundClient:
             watchdog.cancel()
             conn.close()
 
-    def _checked(self, status: int, data: bytes) -> bytes:
+    def _checked(self, status: int, data: bytes, retry_after: float | None = None) -> bytes:
         if status == 200:
             return data
         if 400 <= status < 500 and status not in UNAVAILABLE_4XX:
             raise ProviderRejected(status)
-        raise _bad(f"http_{status}")
+        if status in (429, 503):  # the error body may say it in ms; the larger of the two wins
+            try:
+                ms = json.loads(data).get("retry_after_ms")
+            except ValueError, RecursionError, AttributeError:
+                ms = None
+            if type(ms) is int and ms >= 0:
+                retry_after = max(retry_after or 0.0, min(ms / 1000, MAX_RETRY_AFTER_S))
+        raise ProviderUnavailable(f"http_{status}", retry_after)
 
-    def register(self) -> dict:
-        """Fetch capabilities and check the contract major. Fails closed."""
+    def _limit(self, key: str) -> int | None:
+        value = ((self.capabilities or {}).get("limits") or {}).get(key)
+        return value if type(value) is int and value > 0 else None
+
+    def register(self, timeout_s: float | None = None) -> dict:
+        """Fetch capabilities and check the contract major. Fails closed. Keeps the old ones on
+        failure. timeout_s only lowers the client cap."""
+        timeout = self.timeout_s if timeout_s is None else min(self.timeout_s, timeout_s)
         try:
-            status, data = self._send("GET", "/v1/capabilities", None, self.timeout_s)
+            out = self._send("GET", "/v1/capabilities", None, timeout)
         except _ConnectError:
             raise _bad("connect") from None
-        self.capabilities = parse_capabilities(self._checked(status, data))
+        self.capabilities = parse_capabilities(
+            self._checked(*out, getattr(out, "retry_after", None))
+        )
         return self.capabilities
 
     def ground(
@@ -249,6 +294,8 @@ class GroundClient:
         include_superseded: bool = False,
         tags: list[str] | None = None,
         max_items: int | None = None,
+        traceparent: str | None = None,
+        tracestate: str | None = None,
     ) -> Result:
         if not isinstance(query, str) or not query.strip():
             raise ValueError("query must be a non-empty string")
@@ -258,6 +305,16 @@ class GroundClient:
             raise ValueError("deadline_ms must be an integer of at least 1")
         if max_items is not None and (type(max_items) is not int or max_items < 1):
             raise ValueError("max_items must be an integer of at least 1")
+        if traceparent is not None and not TRACEPARENT_RE.fullmatch(traceparent):
+            raise ValueError("traceparent must be a W3C traceparent")
+        if tracestate is not None and not re.fullmatch(r"[\x20-\x7e]{1,512}", tracestate):
+            raise ValueError("tracestate must be printable ASCII, at most 512 chars")
+        trace = {"traceparent": traceparent or new_traceparent()}
+        if tracestate:
+            trace["tracestate"] = tracestate
+        cap = self._limit("max_items")
+        if max_items is not None and cap:
+            max_items = min(max_items, cap)  # a provider clamps too; the host never asks for more
         allowed = set(labels)
         request = {"query": query, "labels": sorted(allowed)}
         if max_items is not None:
@@ -278,12 +335,15 @@ class GroundClient:
             if left_ms < 1:
                 raise _bad("deadline")
             body = json.dumps({**request, "deadline_ms": left_ms}).encode()
-            timeout = min(self.timeout_s, left_ms / 1000 + GRACE_S)
+            # the deadline sets the socket timeout; the provider clamps to its max_deadline_ms
+            wait_ms = min(left_ms, self._limit("max_deadline_ms") or left_ms)
+            timeout = wait_ms / 1000 + GRACE_S
             try:
-                status, data = self._send("POST", "/v1/ground", body, timeout)
+                out = self._send("POST", "/v1/ground", body, timeout, trace)
             except _ConnectError:
                 if attempt == 2:  # one retry, on connect error only
                     raise _bad("connect") from None
                 continue
-            return parse_response(self._checked(status, data), allowed, allow_old)
+            retry_after = getattr(out, "retry_after", None)
+            return parse_response(self._checked(*out, retry_after), allowed, allow_old)
         raise AssertionError("unreachable")  # pragma: no cover

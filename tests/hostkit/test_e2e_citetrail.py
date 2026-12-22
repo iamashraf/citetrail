@@ -186,7 +186,9 @@ def test_e2e_unavailable_primary_falls_through_to_the_fallback(ct):
         ct.kill()
         r = router.ground(PUBLIC_Q, ["public"], 10_000)
         assert r.status == "found" and r.provider == "fake" and not r.cacheable
-        assert r.attempts == (("citetrail", "connect"),) and fake.calls == 1
+        assert (
+            r.attempts == (("citetrail", "caps_unknown"),) and fake.calls == 1
+        )  # never registered
 
 
 def test_e2e_a_lying_fallback_cannot_widen_labels_after_an_outage(ct):

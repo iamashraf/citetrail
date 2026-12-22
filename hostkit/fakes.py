@@ -12,7 +12,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 MODES = (
     "found", "none", "slow", "5xx", "429", "malformed", "empty_body", "oversize",
     "oversize_nolength", "wrong_label", "unlabelled", "sha_mismatch", "found_no_evidence",
-    "bad_status", "degraded", "reject_422", "reject_401",
+    "bad_status", "degraded", "reject_422", "reject_401", "reject_403", "unknown_reason",
+    "transient_none", "degraded_none", "duplicate_ids", "bad_id", "foreign_prefix",
+    "retry_after_503", "retry_after_body", "new_index_version",
 )  # fmt: skip
 
 
@@ -30,7 +32,7 @@ def evidence(text: str, labels: list[str], doc: str = "fake-fees") -> dict:
 
 class FakeProvider:
     def __init__(self, mode="found", token="fake-token", text="The late fee is £12.", delay=1.0,
-                 oversize=2 << 20, contract="0.1", provenance="quotable", name="fake"):  # fmt: skip
+                 oversize=2 << 20, contract="0.2", provenance="quotable", name="fake"):  # fmt: skip
         if mode not in MODES:
             raise ValueError(mode)
         self.mode, self.token, self.text, self.delay = mode, token, text, delay
@@ -41,7 +43,15 @@ class FakeProvider:
             name,
         )
         self.requests: list[dict] = []
+        self.headers: list[dict] = []  # the headers of each ground call, lower-cased
         self.calls = 0
+        self.caps_calls = 0
+        self.caps_down = False  # capabilities answer 503 while set
+        self.index_version = "fake-1"
+        self.limits = {"max_query_chars": 500, "max_items": 5, "max_deadline_ms": 600_000,
+                       "max_concurrency": 4}  # fmt: skip
+        self.supports = {"as_of": True, "include_superseded": False}
+        self.peak = self.inflight = 0  # concurrent ground calls seen
         self._lock = threading.Lock()
         fake = self
 
@@ -67,10 +77,15 @@ class FakeProvider:
                     return self._json(401, {"error": "unauthorized"})
                 if self.path != "/v1/capabilities":
                     return self._json(404, {})
+                with fake._lock:
+                    fake.caps_calls += 1
+                if fake.caps_down:
+                    return self._json(503, {"error": "unavailable"})
                 self._json(200, {
                     "contract": fake.contract, "provider": {"name": fake.name, "version": "0"},
                     "provenance": fake.provenance, "labels": ["public", "verified"],
-                    "limits": {"max_query_chars": 500},
+                    "limits": fake.limits, "index_version": fake.index_version,
+                    "supports": fake.supports,
                 })  # fmt: skip
 
             def do_POST(self):
@@ -78,13 +93,21 @@ class FakeProvider:
                 with fake._lock:
                     fake.calls += 1
                     fake.requests.append(body)
+                    fake.headers.append({k.lower(): v for k, v in self.headers.items()})
                 if self.headers.get("Authorization") != f"Bearer {fake.token}":
                     return self._json(401, {"error": "unauthorized"})
-                self._ground(body)
+                with fake._lock:
+                    fake.inflight += 1
+                    fake.peak = max(fake.peak, fake.inflight)
+                try:
+                    self._ground(body)
+                finally:
+                    with fake._lock:
+                        fake.inflight -= 1
 
             def _ground(self, body):
                 mode, labels = fake.mode, body["labels"]
-                answer = {"status": "found", "index_version": "fake-1",
+                answer = {"status": "found", "index_version": fake.index_version,
                           "provider": {"name": fake.name, "version": "0"},
                           "evidence": [evidence(fake.text, labels[:1])]}  # fmt: skip
                 if mode == "none":
@@ -95,6 +118,26 @@ class FakeProvider:
                     return self._json(503, {"error": "unavailable"})
                 elif mode == "429":
                     return self._json(429, {"error": "busy"}, extra={"Retry-After": "1"})
+                elif mode == "retry_after_503":
+                    return self._json(503, {"error": "unavailable"}, extra={"Retry-After": "2"})
+                elif mode == "retry_after_body":
+                    return self._json(429, {"error": "busy", "retry_after_ms": 2500})
+                elif mode == "reject_403":
+                    return self._json(403, {"error": "forbidden"})
+                elif mode == "unknown_reason":
+                    answer.update(status="none", reason="rate_limited_by_vendor", evidence=[])
+                elif mode == "transient_none":
+                    answer.update(status="none", reason="deadline", evidence=[])
+                elif mode == "degraded_none":
+                    answer.update(status="none", reason="not_in_corpus", evidence=[], degraded=True)
+                elif mode == "duplicate_ids":
+                    answer["evidence"] = [evidence(fake.text, labels[:1])] * 2
+                elif mode == "bad_id":
+                    answer["evidence"][0]["id"] = "Not A Valid Id"
+                elif mode == "foreign_prefix":
+                    answer["evidence"][0]["id"] = "someone-else:fake-fees@2026-01-01"
+                elif mode == "new_index_version":
+                    answer["index_version"] = "fake-2"
                 elif mode == "reject_422":
                     return self._json(422, {"error": "invalid"})
                 elif mode == "reject_401":
