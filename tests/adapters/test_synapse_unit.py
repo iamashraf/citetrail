@@ -17,8 +17,8 @@ from adapters.synapse import (
     to_passage,
     unit_vector,
 )
-from hostkit.client import ProviderRejected, ProviderUnavailable, Result
 from hostkit.fakes import FakeProvider
+from hostkit.results import ProviderRejected, ProviderUnavailable, Result
 
 SECRET_QUERY = "my card 4929 1234 5678 9012 fee?"
 ZERO_WIDTH, NBSP, LONE_SURROGATE = chr(0x200B), chr(0xA0), chr(0xD800)

@@ -21,8 +21,8 @@ from citetrail.backend import OKFBackend
 from citetrail.server import make_server
 from evals.harness import NaiveBackend, ScriptedModel, doc, make_bundle
 
-# a copy of reports/contract-v0.1.openapi.yaml: refresh it when the contract changes
-SPEC = yaml.safe_load(Path(__file__).with_name("contract-v0.1.openapi.yaml").read_text())
+# the contract this server answers to; test_contract_v02_spec checks the file itself
+SPEC = yaml.safe_load(Path(__file__).with_name("contract-v0.2.openapi.yaml").read_text())
 RESPONSE = Draft202012Validator(
     {"$ref": "#/components/schemas/GroundResponse", "components": SPEC["components"]}
 )

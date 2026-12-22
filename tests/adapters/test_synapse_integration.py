@@ -13,7 +13,8 @@ from adapters.synapse import CitetrailBackend, SearchUnavailable, load
 from citetrail.backend import OKFBackend
 from citetrail.bundle import Bundle, build
 from citetrail.server import make_server
-from hostkit.client import GroundClient, ProviderRejected
+from hostkit.client import GroundClient
+from hostkit.results import ProviderRejected
 
 TOKEN = "integration-token"
 CARDS = "/fees/fees-cards.md"

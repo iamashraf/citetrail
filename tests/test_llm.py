@@ -2,8 +2,8 @@ import json
 
 import httpx
 
-from citetrail.backend import TOOLS
 from citetrail.llm import OllamaClient
+from citetrail.prompts import TOOLS
 
 
 def test_tool_call_reply_is_read_as_the_action():

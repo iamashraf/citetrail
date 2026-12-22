@@ -8,7 +8,8 @@ import pytest
 from citetrail.backend import OKFBackend
 from citetrail.bundle import Bundle
 from citetrail.server import make_server, tls_context
-from hostkit.client import GroundClient, ProviderUnavailable
+from hostkit.client import GroundClient
+from hostkit.results import ProviderUnavailable
 from test_server import TOKEN, Model
 
 
@@ -64,7 +65,7 @@ def test_https_without_any_client_cert_is_refused_by_the_server(url):
 
 
 def test_a_wrong_token_over_good_tls_is_a_rejection_not_an_outage(url, pki):
-    from hostkit.client import ProviderRejected
+    from hostkit.results import ProviderRejected
 
     c = GroundClient(url, "wrong", ssl_context=context(pki.ca, pki.client))
     with pytest.raises(ProviderRejected):

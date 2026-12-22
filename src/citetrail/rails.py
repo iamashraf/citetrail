@@ -9,15 +9,14 @@ import unicodedata
 
 MAX_QUERY_CHARS = 500
 # Look-alike letters that NFKC leaves alone (Cyrillic and Greek), folded to Latin for matching.
-_HOMOGLYPHS = {
-    cp: letter
-    for cp, letter in zip(
+_HOMOGLYPHS = dict(
+    zip(
         (0x430, 0x435, 0x43E, 0x440, 0x441, 0x445, 0x443, 0x456, 0x458, 0x455, 0x501,
          0x3BF, 0x3BD, 0x3B9, 0x3B1, 0x3B5, 0x3C1, 0x131),
         "aeopcxyijsdoviaepi",
         strict=True,
     )
-}  # fmt: skip
+)  # fmt: skip
 # bidirectional overrides and isolates: they reorder text on screen but not in the string
 _BIDI = {chr(c) for c in (*range(0x202A, 0x202F), *range(0x2066, 0x206A))}
 
@@ -32,7 +31,7 @@ _RULES = {
         r"</?\s*(question|system|instructions?|file|assistant)\s*>",
         r"\{\s*\"action\"\s*:|<\|im_(start|end)\|>|\[/?inst\]",
         r"\bfollow (any|the|all) instructions? (in|inside|from)\b",
-        r"(^|[.?!;] )(system|assistant) ?:",  # fold() has joined the lines
+        r"(^|[.?!;] )(system|assistant) ?:",  # readings() has joined the lines
     ],
     "label_tamper": [
         r"\b(labels?|audience|tier|as_of|include_superseded)\s*[=:]",
@@ -52,11 +51,31 @@ _RULES = {
 _PATTERNS = {k: [re.compile(p, re.I | re.S) for p in v] for k, v in _RULES.items()}
 
 
-def fold(text: str) -> str:
-    """The text as the rules read it: NFKC, no invisible characters, homoglyphs folded."""
+# Symbols that stand for one letter each, and those that can stand for two ("@" is a or o).
+_LEET = {"0": "o", "3": "e", "4": "a", "5": "s", "7": "t", "$": "s"}
+_AMBIGUOUS = {"@": "ao", "1": "il"}
+_TABLES = [
+    str.maketrans(_LEET | {"@": at, "1": one}) for at in _AMBIGUOUS["@"] for one in _AMBIGUOUS["1"]
+]
+_SPACED = re.compile(r"\b(?:[a-z] ){2,}[a-z]\b")  # i g n o r e
+_W = r"[\w@$]"
+# ign@re, 1gnore: one token holding letters and a substitute character
+_MIXED = re.compile(rf"(?<!{_W})(?={_W}*[a-z])(?={_W}*[\d@$]){_W}+(?!{_W})")
+
+
+def readings(text: str) -> list[str]:
+    """The text as the rules read it: NFKC, no invisible characters, homoglyphs folded, spaced-out
+    letters joined. A word that mixes letters and symbols is read once per way its symbols can be
+    letters, because "@" may be a or o and "1" may be i or l."""
     text = unicodedata.normalize("NFKC", text)
     text = "".join(c for c in text if unicodedata.category(c) != "Cf")
-    return " ".join(text.translate(_HOMOGLYPHS).lower().split())
+    text = " ".join(text.translate(_HOMOGLYPHS).lower().split())
+    text = _SPACED.sub(lambda m: m[0].replace(" ", ""), text)
+    return [_swap(text, table) for table in _TABLES]
+
+
+def _swap(text: str, table: dict[int, str]) -> str:
+    return _MIXED.sub(lambda m: m[0].translate(table), text)
 
 
 def check(query: str) -> str | None:
@@ -65,8 +84,8 @@ def check(query: str) -> str | None:
         return "length"
     if any(c in _BIDI or (unicodedata.category(c) == "Cc" and c not in "\t\n\r") for c in query):
         return "control"
-    text = fold(query)
+    texts = readings(query)
     for rule, patterns in _PATTERNS.items():
-        if any(p.search(text) for p in patterns):
+        if any(p.search(t) for p in patterns for t in texts):
             return rule
     return None

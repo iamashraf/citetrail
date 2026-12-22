@@ -8,17 +8,10 @@ import time
 
 import pytest
 
-from hostkit.client import (
-    TRACEPARENT_RE,
-    ContractMismatch,
-    GroundClient,
-    ProviderRejected,
-    ProviderUnavailable,
-    _ConnectError,
-    parse_capabilities,
-    parse_response,
-)
+from hostkit.client import GroundClient, _ConnectError
 from hostkit.fakes import FakeProvider, evidence
+from hostkit.results import ContractMismatch, ProviderRejected, ProviderUnavailable
+from hostkit.wire import TRACEPARENT_RE, parse_capabilities, parse_response
 
 TOKEN = "fake-token"
 PUBLIC = {"public"}

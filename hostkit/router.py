@@ -14,17 +14,14 @@ import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
+from typing import Any
 
-from hostkit.client import (
-    ContractMismatch,
-    ProviderRejected,
-    ProviderUnavailable,
-    Result,
-    new_traceparent,
-)
+from hostkit.results import ContractMismatch, ProviderRejected, ProviderUnavailable, Result
+from hostkit.wire import new_traceparent
 
 log = logging.getLogger(__name__)
 ROLES = ("primary", "fallback", "shadow")
+FALLBACK_RESERVE_MS = 400  # time kept back so a slow provider cannot spend the whole deadline
 NAME_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")  # the evidence id namespace
 
 
@@ -73,7 +70,7 @@ class Reply:
     result: Result | None
     provider: str | None  # who answered
     cacheable: bool
-    attempts: tuple[tuple[str, str], ...] = ()  # (provider, reason) for each one that failed
+    attempts: tuple[tuple[str, str | None], ...] = ()  # (provider, reason) for each one that failed
     reason: str | None = None  # why unavailable
 
 
@@ -143,6 +140,12 @@ class Router:
         for field in ("as_of", "include_superseded"):  # never send a narrowing field unsupported
             if args.get(field) not in (None, False) and supports.get(field) is not True:
                 return f"unsupported_{field}"
+        declared = caps.get("labels")  # [] declares nothing: no label of the host matches
+        if declared is not None and not set(args["labels"]) & set(declared):
+            return "labels_mismatch"  # none of the labels the host sends is one it declares
+        cap = (caps.get("limits") or {}).get("max_query_chars")
+        if type(cap) is int and len(args["query"]) > cap:
+            return "query_too_long"  # another provider may take a longer query
         return None
 
     def _call(self, p: dict, args: dict, left_ms: int) -> Result:
@@ -202,7 +205,12 @@ class Router:
 
     def _shadow(self, p: dict, args: dict, deadline_ms: int) -> None:
         start = self.clock()
-        record = {"provider": p["name"], "status": "error", "reason": None, "ids": []}
+        record: dict[str, Any] = {
+            "provider": p["name"],
+            "status": "error",
+            "reason": None,
+            "ids": [],
+        }
         try:
             result = self._call(p, args, deadline_ms)
             record.update(
@@ -261,14 +269,15 @@ class Router:
             if p["role"] == "shadow":
                 self._start_shadow(p, args, deadline_ms)
         chain = [p for role in ("primary", "fallback") for p in scoped if p["role"] == role]
-        attempts: list[tuple[str, str]] = []
-        for p in chain:
+        attempts: list[tuple[str, str | None]] = []
+        for i, p in enumerate(chain):
             left = math.ceil(deadline_ms - (self.clock() - start) * 1000)
             if left < 1:
                 attempts.append((p["name"], "deadline"))
                 break
+            budget = left if i == len(chain) - 1 else left - min(FALLBACK_RESERVE_MS, left // 2)
             try:
-                result = self._call(p, args, left)
+                result = self._call(p, args, budget)
             except ProviderUnavailable as err:
                 attempts.append((p["name"], err.reason))
                 continue
