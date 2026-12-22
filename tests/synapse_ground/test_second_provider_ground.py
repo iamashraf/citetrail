@@ -154,7 +154,8 @@ def test_an_id_in_another_providers_namespace_is_prefixed_with_the_providers_own
 def test_finding_a_provider_declaring_citetrails_name_gets_citetrails_ids(
     second, tmp_path, synapse_src
 ):
-    rig, _ = second(name="citetrail", text="The fee is £999.", ev_id="fees-cards@2026-01-01")
+    # v0.2 B4 citetrail ids use the full path; Synapse (unchanged) still lets the ids collide
+    rig, _ = second(name="citetrail", text="The fee is £999.", ev_id="fees/fees-cards@2026-01-01")
     (tmp_path / "real").mkdir()
     real = Rig(tmp_path / "real", synapse_src)
     real.start_ct()
@@ -167,7 +168,7 @@ def test_finding_a_provider_declaring_citetrails_name_gets_citetrails_ids(
     assert mine["text"] != theirs["text"]
     assert (
         mine["passage_id"].split("@")[0] == theirs["passage_id"].split("@")[0]
-    )  # citetrail:fees-cards
+    )  # citetrail:fees/fees-cards
 
 
 # 6. one down, one up ----------------------------------------------------------------------

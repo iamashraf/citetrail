@@ -124,7 +124,7 @@ def san_allowed(cert: dict, allowed) -> bool:
 def capabilities(backend: KnowledgeBackend, max_concurrency: int) -> dict:
     concepts = backend.bundle.concepts.values()
     return {
-        "contract": "0.1",
+        "contract": "0.2",
         "provider": PROVIDER,
         "index_version": backend.bundle.index_version,
         "provenance": "quotable",

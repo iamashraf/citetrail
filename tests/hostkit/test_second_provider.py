@@ -113,21 +113,30 @@ def test_extra_fields_on_the_reply_and_on_evidence_are_ignored(fakes):
     assert reply.status == "found" and reply.provider == "citesearch"
 
 
-@pytest.mark.parametrize(
-    "mode,answer",
-    [
-        ("none", {"reason": "rate_limited"}),  # a reason the contract does not list
-        ("found", {"reason": "rate_limited"}),
-        ("found", {"status": "partial"}),  # a status the contract does not list
-        ("none", {"status": "partial"}),
-    ],
-)
-def test_an_unknown_reason_or_status_is_unavailable_and_the_chain_moves_on(fakes, mode, answer):
-    b = fakes(name="citesearch", mode=mode, answer=answer)
+@pytest.mark.parametrize("mode", ["found", "none"])
+def test_an_unknown_status_is_unavailable_and_the_chain_moves_on(fakes, mode):
+    b = fakes(name="citesearch", mode=mode, answer={"status": "partial"})  # not in the contract
     a = fakes(name="citetrail")
     reply = ask(router(entry(b), entry(a, "fallback")))
     assert reply.status == "found" and reply.provider == "citetrail"
     assert reply.attempts == (("citesearch", "schema"),)
+
+
+# v0.1 made an unknown reason unavailable too. v0.2 B3: on a none it is a final none that is
+# never cached; on a found it is an unknown field and is ignored.
+def test_an_unknown_reason_on_a_none_is_final_and_not_cached(fakes):
+    b = fakes(name="citesearch", mode="none", answer={"reason": "rate_limited"})
+    a = fakes(name="citetrail")
+    reply = ask(router(entry(b), entry(a, "fallback")))
+    assert (reply.status, reply.provider, reply.cacheable) == ("none", "citesearch", False)
+    assert reply.result.reason == "rate_limited" and a.calls == 0
+
+
+def test_a_reason_on_a_found_is_ignored(fakes):
+    b = fakes(name="citesearch", answer={"reason": "rate_limited"})
+    a = fakes(name="citetrail")
+    reply = ask(router(entry(b), entry(a, "fallback")))
+    assert (reply.status, reply.provider) == ("found", "citesearch") and a.calls == 0
 
 
 # 4. latency -------------------------------------------------------------------------------
@@ -136,10 +145,11 @@ def test_an_unknown_reason_or_status_is_unavailable_and_the_chain_moves_on(fakes
 def test_a_slow_provider_opens_its_own_breaker_and_not_the_others(fakes):
     b = fakes(name="citesearch", mode="slow", delay=0.6)
     a = fakes(name="citetrail")
-    r = router(entry(b, scope={"b"}, timeout_s=0.1), entry(a, scope={"a"}), breaker_cooldown_s=60.0)
+    r = router(entry(b, scope={"b"}), entry(a, scope={"a"}), breaker_cooldown_s=60.0)
+    # v0.2 S9: the socket timeout comes from deadline_ms, not timeout_s, so the deadline is short
     for _ in range(3):
-        assert ask(r, tags=["b"]).status == "unavailable"
-    assert ask(r, tags=["b"]).reason == "breaker_open" and b.calls == 3
+        assert ask(r, tags=["b"], deadline_ms=100).status == "unavailable"
+    assert ask(r, tags=["b"], deadline_ms=100).reason == "breaker_open" and b.calls == 3
     assert ask(r, tags=["a"]).status == "found"  # A: own breaker, still closed
     breakers = {p["name"]: p["breaker"].state for p in r.providers}
     assert breakers == {"citesearch": "open", "citetrail": "closed"}
@@ -166,16 +176,18 @@ def test_a_slow_primary_leaves_the_fallback_time_to_answer(fakes):
 # 5. ids -----------------------------------------------------------------------------------
 
 
-def test_finding_a_providers_ids_come_back_as_sent_even_in_another_providers_namespace(fakes):
+# Finding in v0.1: B's id came back as sent, in citetrail's namespace, so two providers' ids for
+# different text collided. v0.2 B4: the host-config name is the namespace and the host rewrites it.
+def test_a_providers_ids_are_put_in_its_own_host_config_namespace(fakes):
     a = fakes(name="citetrail", ev_id="citetrail:fees-cards@2026-01-01")
     b = fakes(name="citesearch", ev_id="citetrail:fees-cards@2026-01-01", text="Another fee.")
     ra, rb = ask(router(entry(a))), ask(router(entry(b)))
-    assert ra.result.evidence[0]["id"] == rb.result.evidence[0]["id"]
-    assert ra.result.evidence[0]["text"] != rb.result.evidence[0]["text"]
+    assert ra.result.evidence[0]["id"] == "citetrail:fees-cards@2026-01-01"
+    assert rb.result.evidence[0]["id"] == "citesearch:fees-cards@2026-01-01"
 
 
 @pytest.mark.xfail(
-    strict=True, reason="hostkit does not check an id is in the provider's own namespace"
+    strict=True, reason="v0.2 B4 allows rewrite or check: hostkit rewrites the prefix instead"
 )
 def test_an_id_outside_the_providers_own_namespace_is_unavailable(fakes):
     b = fakes(name="citesearch", ev_id="citetrail:fees-cards@2026-01-01")
@@ -197,16 +209,17 @@ def down_entry(name):
     return {"name": name, "client": GroundClient(url, "t", timeout_s=0.5), "role": "fallback"}
 
 
-def test_finding_a_fallback_that_is_down_at_start_stops_the_router_being_built(fakes):
+# Finding in v0.1: a fallback down at start raised ProviderUnavailable from Router.__init__.
+# v0.2 B2: registration is lazy; the down provider is unavailable with reason caps_unknown.
+def test_a_fallback_that_is_down_at_start_is_caps_unknown_when_asked(fakes):
     a = fakes(name="citetrail")
-    with pytest.raises(Exception) as err:
-        router(entry(a), down_entry("citesearch"))
-    assert type(err.value).__name__ == "ProviderUnavailable"
+    r = router(entry(a), down_entry("citesearch"))
+    a.mode = "5xx"
+    reply = ask(r)
+    assert reply.status == "unavailable"
+    assert reply.attempts == (("citetrail", "http_503"), ("citesearch", "caps_unknown"))
 
 
-@pytest.mark.xfail(
-    strict=True, reason="Router.__init__ registers every provider; one that is down raises"
-)
 def test_a_fallback_that_is_down_at_start_does_not_stop_the_primary(fakes):
     a = fakes(name="citetrail")
     r = router(entry(a), down_entry("citesearch"))

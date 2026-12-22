@@ -140,7 +140,7 @@ def test_e2e_a_scoped_request_does_not_make_citetrail_reject_it(ct):
 
 def test_e2e_register_reads_the_real_capabilities(ct):
     caps = client(ct).register()
-    assert caps["contract"] == "0.1" and caps["provenance"] == "quotable"
+    assert caps["contract"] == "0.2" and caps["provenance"] == "quotable"
     assert {"public", "verified"} <= set(caps["labels"])
 
 

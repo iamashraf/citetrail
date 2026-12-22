@@ -1,3 +1,4 @@
+import logging
 import threading
 import time
 
@@ -235,13 +236,20 @@ def test_unit_all_unavailable_is_its_own_outcome_never_none():
     assert r.attempts == (("p", "timeout"), ("f", "http_429"))
 
 
-def test_unit_a_rejection_is_a_config_error_and_the_fallback_answers(caplog):
-    f = Stub()
-    router = Router([entry("p", Stub(ProviderRejected(401))), entry("f", f, "fallback")])
-    r = ask(router)
+def test_unit_a_rejection_is_a_config_error_and_the_fallback_answers():
+    records = []  # not caplog: the suite runs with -p no:logging
+    handler = logging.Handler()
+    handler.emit = records.append
+    logging.getLogger("hostkit.router").addHandler(handler)
+    try:
+        f = Stub()
+        router = Router([entry("p", Stub(ProviderRejected(401))), entry("f", f, "fallback")])
+        r = ask(router)
+    finally:
+        logging.getLogger("hostkit.router").removeHandler(handler)
     assert r.status == "found" and r.provider == "f" and r.attempts == (("p", "config_http_401"),)
-    assert any(x.levelname == "ERROR" and "401" in x.getMessage() for x in caplog.records)
-    assert CANARY not in caplog.text
+    assert any(x.levelname == "ERROR" and "401" in x.getMessage() for x in records)
+    assert not any(CANARY in x.getMessage() for x in records)
 
 
 def test_unit_a_rejection_with_no_fallback_is_unavailable_never_raised():
