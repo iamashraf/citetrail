@@ -210,6 +210,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class _Server(ThreadingHTTPServer):
+    request_queue_size = 128  # the default 5 resets a burst of connections under load
     tls: ssl.SSLContext | None = None
     client_sans: tuple[str, ...] = ()
     write_sans: tuple[str, ...] = ()
