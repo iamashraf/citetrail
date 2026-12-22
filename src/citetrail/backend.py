@@ -9,7 +9,7 @@ import yaml
 from citetrail import telemetry
 from citetrail.agent import Agent
 from citetrail.bundle import Bundle
-from citetrail.contract import REFUSAL, Answer, KnowledgeBackend, Tier
+from citetrail.contract import REFUSAL, Answer, Tier
 from citetrail.llm import LLMClient, OllamaClient
 from citetrail.prompts import MAX_QUESTION, MODES, TIER_LABELS
 from citetrail.reader import Reader
@@ -96,7 +96,7 @@ def load_config(path: Path) -> dict:
     return yaml.safe_load(path.read_text())
 
 
-def load_backend(path: Path = Path("config.yaml")) -> KnowledgeBackend:
+def load_backend(path: Path = Path("config.yaml")) -> OKFBackend:
     """The single entry point: config in, a KnowledgeBackend out."""
     cfg = load_config(path)
     if cfg.get("backend") != "okf":

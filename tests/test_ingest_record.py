@@ -136,3 +136,8 @@ def test_the_effective_date_may_be_today_or_tomorrow_but_not_later():
 )
 def test_shapes_are_exact(key, value):
     assert reject(parse_put, "fees-a", body(**{key: value}), None, 10_000)[:2] == (422, "invalid")
+
+
+def test_a_carriage_return_inside_the_body_is_refused():
+    text = "# T\n\nP\r\nmore\n"
+    assert reject(parse_put, "fees-a", body(text), None, 10_000) == (422, "invalid", "text")

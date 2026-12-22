@@ -234,3 +234,26 @@ def test_an_upload_is_found_whatever_date_the_provider_pins_as_today(start):
     api = start(today=date(2000, 1, 1))  # config.yaml pins today; an upload is dated after it
     assert api.put().status_code == 200
     assert api.ground().json()["status"] == "found"
+
+
+def test_updated_since_compares_instants_not_strings(api):
+    from datetime import datetime, timedelta, timezone
+    from urllib.parse import quote
+
+    api.put()
+    stamp = datetime.fromisoformat(
+        api.call("GET", "/v1/documents/fees-cards-2026").json()["updated_at"]
+    )
+    later = (stamp + timedelta(hours=1)).astimezone(timezone(timedelta(hours=-12)))
+    # as text the stamp sorts after this value, as an instant it is an hour before it
+    got = api.call("GET", f"/v1/documents?updated_since={quote(later.isoformat())}").json()
+    assert got == {"documents": []}
+    earlier = (stamp - timedelta(hours=1)).astimezone(timezone(timedelta(hours=12)))
+    got = api.call("GET", f"/v1/documents?updated_since={quote(earlier.isoformat())}").json()
+    assert [d["id"] for d in got["documents"]] == ["fees-cards-2026"]
+
+
+@pytest.mark.parametrize("as_of", ["2026-W01-1", "２０２６-01-01", "20260101", "2026-1-1"])
+def test_as_of_must_be_a_plain_calendar_date(api, as_of):
+    r = api.ground(as_of=as_of)
+    assert r.status_code == 422 and r.json() == {"error": "invalid", "field": "as_of"}

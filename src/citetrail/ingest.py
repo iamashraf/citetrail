@@ -66,7 +66,7 @@ class Store:
         self.gens = Generations(source)
         self.allowed = allowed_labels
         self.max_bytes, self.max_documents, self.wait = max_document_bytes, max_documents, wait
-        self.bundle: Bundle | None = None
+        self.bundle: Bundle  # set by start(), before the first request
         self.on_change: Callable[[Bundle], None] | None = None  # runs inside the writer lock
 
     @property

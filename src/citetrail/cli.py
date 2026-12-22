@@ -4,7 +4,7 @@ import json
 import os
 import ssl
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, NoReturn
 
 import typer
 
@@ -76,7 +76,7 @@ def serve(
     token. The documents live in --source and the bundle is rebuilt from them at start.
     """
 
-    def refuse(message: str):
+    def refuse(message: str) -> NoReturn:
         typer.echo(message, err=True)
         raise typer.Exit(2)
 
@@ -99,7 +99,8 @@ def serve(
             err=True,
         )
     else:
-        if missing := [flag for flag, path in files.items() if path is None]:
+        if tls_cert is None or tls_key is None or tls_client_ca is None:
+            missing = [flag for flag, path in files.items() if path is None]
             refuse(f"mutual TLS is required; missing {', '.join(missing)}")
         if token is None:
             refuse("set CITETRAIL_TOKEN: the bearer token is the second factor beside mutual TLS")

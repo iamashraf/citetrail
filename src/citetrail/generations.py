@@ -28,7 +28,7 @@ def bundle_lock(out: Path, wait: float | None = None) -> Iterator[None]:
                 fcntl.flock(handle, fcntl.LOCK_EX | (0 if deadline is None else fcntl.LOCK_NB))
                 break
             except BlockingIOError:
-                if time.monotonic() >= deadline:
+                if deadline is None or time.monotonic() >= deadline:
                     raise Rejected(503, "busy") from None
                 time.sleep(0.01)
         try:

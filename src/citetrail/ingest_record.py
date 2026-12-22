@@ -82,7 +82,7 @@ def parse_put(doc_id: str, body: object, allowed: frozenset[str] | None, max_byt
     if type(revision) is not int or revision < 1:
         raise invalid("revision")
     text = body.get("text")
-    if not _clean(text):
+    if not isinstance(text, str) or not _clean(text):
         raise invalid("text")
     raw = text.encode()
     if len(raw) > max_bytes:
@@ -93,12 +93,12 @@ def parse_put(doc_id: str, body: object, allowed: frozenset[str] | None, max_byt
     if (
         not isinstance(labels, list)
         or not 0 < len(labels) <= MAX_LABELS
-        or not all(_clean(x) and LABEL.fullmatch(x) for x in labels)
+        or not all(isinstance(x, str) and _clean(x) and LABEL.fullmatch(x) for x in labels)
     ):
         raise invalid("labels")
     stamp = body.get("effective_date")
     try:
-        if not _clean(stamp) or not DATE.fullmatch(stamp):
+        if not isinstance(stamp, str) or not _clean(stamp) or not DATE.fullmatch(stamp):
             raise ValueError
         day = date.fromisoformat(stamp)
     except ValueError:
@@ -110,7 +110,8 @@ def parse_put(doc_id: str, body: object, allowed: frozenset[str] | None, max_byt
         not isinstance(tags, list)
         or len(tags) > MAX_TAGS
         or not all(
-            _clean(t)
+            isinstance(t, str)
+            and _clean(t)
             and 0 < len(t) <= MAX_TAG_CHARS
             and not any(c.isspace() or c == "," for c in t)
             for t in tags
