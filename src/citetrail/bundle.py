@@ -12,6 +12,8 @@ from urllib.parse import unquote
 import yaml
 
 RELATED = "\n# Related\n\n"  # appended after the verbatim source body
+DOC_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,99}")
+RESERVED = frozenset({"index", "log", "readme"})  # names the bundle or the folder already uses
 SECTIONS = {
     "products": "Accounts, cards, loans, mortgages, savings, offers and eligibility criteria.",
     "fees": "Fee schedules, current and superseded editions.",
@@ -30,6 +32,29 @@ class Concept:
     path: str  # bundle-relative, e.g. fees/fees-cards.md
     meta: dict
     body: str  # without the generated Related section
+
+
+class InvalidDocument(ValueError):
+    """A document the bundle cannot hold. field is a fixed name, never document text."""
+
+    def __init__(self, field: str):
+        super().__init__(field)
+        self.field = field
+
+
+def check_document(doc_id: str, meta: dict, text: str) -> None:
+    """Raise InvalidDocument(field) unless the id, front matter and body can be built."""
+    if not DOC_ID.fullmatch(doc_id) or doc_id in RESERVED:
+        raise InvalidDocument("id")
+    newer = meta.get("superseded_by")
+    if newer is not None and (
+        not isinstance(newer, str) or not DOC_ID.fullmatch(newer) or newer == doc_id
+    ):
+        raise InvalidDocument("superseded_by")
+    # a title line, a blank line, then the paragraph that becomes the description; and nothing
+    # that could read as front matter or as the generated Related section
+    if text.startswith("---") or RELATED in text or not re.match(r"# \S.*\n\n\S", text):
+        raise InvalidDocument("text")
 
 
 def split_front_matter(text: str) -> tuple[dict, str]:
@@ -63,8 +88,10 @@ def build(source: Path, out: Path) -> int:
         meta, body = split_front_matter(_read(src))
         if not meta:  # README.md describes the folder
             continue
-        if RELATED in body:
-            raise ValueError(f"{src.name}: already has a Related section")
+        try:
+            check_document(src.stem, meta, body)
+        except InvalidDocument as err:
+            raise ValueError(f"{src.name}: invalid {err.field}") from None
         section, kind = next(
             (v for k, v in BY_PREFIX.items() if src.stem.startswith(k)), ("products", "Product")
         )
