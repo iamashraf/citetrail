@@ -56,8 +56,8 @@ A query over `max_query_chars` (500) is a 422 `{"error":"invalid","field":"query
 
 `mode` in `config.yaml` picks how the backend finds evidence. It is a config setting, not a request field, so the contract does not change.
 
-- `retrieve_first` (default): search the files the caller may see, then one model call that quotes a shown file word for word or declines. `retrieve_k` (default 4) sets how many files go to the model.
-- `agent`: the model opens the index and concept files over several calls. Use it when search misses the evidence on your corpus (check with `citetrail eval`) and a slower answer is fine. On the 236 tune questions it took 5.6 s at p50 against about 2.3 s.
+- `retrieve_first` (default in the shipped `config.yaml`; a config without `mode` runs `agent`): search the files the caller may see, then one model call that quotes a shown file word for word or declines. `retrieve_k` (default 4) sets how many files go to the model.
+- `agent`: the model opens the index and concept files over several calls. Use it when search misses the evidence on your corpus (check with `citetrail eval`) and a slower answer is fine. On the 236 tune questions it took 5.6 s at p50 against 2.0 to 2.3 s.
 
 ### Search
 

@@ -11,7 +11,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from citetrail import embeddings
+from citetrail import embeddings, telemetry
 from citetrail.bundle import Bundle, Concept
 from citetrail.embeddings import DenseIndex, Embedder
 from citetrail.lexical import Bm25, tokens
@@ -121,6 +121,7 @@ class Retriever:
         """The k best concepts of pool. BM25 returns nothing when no word is shared."""
         by_path = {c.path: c for c in pool}
         scores = self._dense_scores(query, set(by_path), timeout)
+        telemetry.record({"citetrail.search": "bm25" if scores is None else "dense"})
         if scores is None:
             scores = {p: s for p, s in self._bm25.rank(query).items() if p in by_path}
         best = sorted(scores, key=lambda p: (-scores[p], p))[:k]

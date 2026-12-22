@@ -9,6 +9,7 @@ import json
 import math
 import os
 import re
+import uuid
 from pathlib import Path
 from typing import Protocol
 
@@ -96,6 +97,12 @@ def load(path: Path, model: str) -> dict[str, Vector]:
 
 def save(path: Path, version: str, model: str, vectors: dict[str, Vector]) -> None:
     """Write the vectors of this bundle version in one rename: no reader sees half a file."""
-    tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}")
-    tmp.write_text(json.dumps({"index_version": version, "model": model, "vectors": vectors}))
-    os.replace(tmp, path)
+    tmp = path.with_name(f"{path.name}.tmp-{uuid.uuid4().hex}")  # two builds may run at once
+    try:
+        with open(tmp, "w") as handle:
+            json.dump({"index_version": version, "model": model, "vectors": vectors}, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)

@@ -123,6 +123,32 @@ def test_edge_backend_down_at_start_serves_bm25_and_builds_the_index_when_it_ret
     assert [c.path for c in r.search([FEE, HOURS], "penalty", 1)] == ["docs/fee.md"]
 
 
+def test_unit_each_search_records_whether_it_used_embeddings_or_the_fallback(monkeypatch):
+    seen = []
+    monkeypatch.setattr("citetrail.retrieve.telemetry.record", seen.append)
+    fake = Fake()
+    r = retriever(FEE, HOURS, fake=fake)
+    r.search([FEE, HOURS], "card fee", 1)
+    fake.down = True
+    r.search([FEE, HOURS], "card fee", 1)
+    assert seen == [{"citetrail.search": "dense"}, {"citetrail.search": "bm25"}]
+
+
+def test_unit_two_builds_at_once_leave_one_valid_file(tmp_path):
+    cache = tmp_path / "bundle.embeddings.json"
+    vectors = {"k": [1.0, 0.0]}
+    threads = [
+        threading.Thread(target=embeddings.save, args=(cache, f"v{i}", "m", vectors))
+        for i in range(8)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert embeddings.load(cache, "m") == vectors
+    assert [p.name for p in tmp_path.iterdir()] == ["bundle.embeddings.json"]
+
+
 def test_edge_spent_deadline_skips_the_embedding_call():
     fake = Fake()
     r = retriever(FEE, HOURS, fake=fake)
