@@ -30,7 +30,8 @@ def evidence(text: str, labels: list[str], doc: str = "fake-fees") -> dict:
 
 class FakeProvider:
     def __init__(self, mode="found", token="fake-token", text="The late fee is £12.", delay=1.0,
-                 oversize=2 << 20, contract="0.1", provenance="quotable", name="fake"):  # fmt: skip
+                 oversize=2 << 20, contract="0.1", provenance="quotable", name="fake", caps=None,
+                 answer=None, ev_id=None):  # fmt: skip
         if mode not in MODES:
             raise ValueError(mode)
         self.mode, self.token, self.text, self.delay = mode, token, text, delay
@@ -40,6 +41,10 @@ class FakeProvider:
             provenance,
             name,
         )
+        # a second provider that differs on purpose: caps merge into /v1/capabilities, answer into
+        # every ground reply (extra or unknown fields, a reason or status the host does not know),
+        # ev_id replaces the id of each evidence item
+        self.caps, self.answer, self.ev_id = caps or {}, answer or {}, ev_id
         self.requests: list[dict] = []
         self.calls = 0
         self._lock = threading.Lock()
@@ -71,7 +76,7 @@ class FakeProvider:
                     "contract": fake.contract, "provider": {"name": fake.name, "version": "0"},
                     "provenance": fake.provenance, "labels": ["public", "verified"],
                     "limits": {"max_query_chars": 500},
-                })  # fmt: skip
+                } | fake.caps)  # fmt: skip
 
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
@@ -87,8 +92,15 @@ class FakeProvider:
                 answer = {"status": "found", "index_version": "fake-1",
                           "provider": {"name": fake.name, "version": "0"},
                           "evidence": [evidence(fake.text, labels[:1])]}  # fmt: skip
-                if mode == "none":
-                    answer.update(status="none", reason="not_in_corpus", evidence=[])
+                if fake.ev_id:
+                    for item in answer["evidence"]:
+                        item["id"] = fake.ev_id
+                limit = ({"max_query_chars": 500} | fake.caps.get("limits", {})).get(
+                    "max_query_chars"
+                )
+                if mode == "none" or (mode == "found" and limit and len(body["query"]) > limit):
+                    reason = "not_in_corpus" if mode == "none" else "input_too_long"
+                    answer.update(status="none", reason=reason, evidence=[])
                 elif mode == "slow":
                     time.sleep(fake.delay)
                 elif mode == "5xx":
@@ -121,7 +133,7 @@ class FakeProvider:
                     answer["status"] = "maybe"
                 elif mode == "degraded":
                     answer["degraded"] = True
-                self._json(200, answer)
+                self._json(200, answer | fake.answer)
 
         class Server(ThreadingHTTPServer):
             daemon_threads = True
