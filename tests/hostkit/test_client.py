@@ -1,6 +1,7 @@
 import datetime
 import hashlib
 import json
+import re
 import socket
 import threading
 import time
@@ -8,6 +9,7 @@ import time
 import pytest
 
 from hostkit.client import (
+    TRACEPARENT_RE,
     ContractMismatch,
     GroundClient,
     ProviderRejected,
@@ -82,7 +84,9 @@ def test_unit_parse_found_and_none():
         lambda b: b.update(evidence=["x"]),
         lambda b: b.update(degraded="yes"),
         lambda b: b.update(low_confidence=1),
-        lambda b: b.update(reason="because"),
+        lambda b: b.update(reason=7),
+        lambda b: b["evidence"][0].update(id="Not A Valid Id"),
+        lambda b: b["evidence"][0].update(id="nocolon"),
         lambda b: b.update(status="none", evidence=[]),  # none without a reason
         lambda b: b.update(status="none", reason="not_in_corpus"),  # none that carries evidence
         lambda b: b["evidence"][0].pop("text"),
@@ -171,8 +175,8 @@ def test_unit_degraded_and_transient_results_are_not_cacheable():
     assert parse_response(none(reason="below_gate"), PUBLIC, False).cacheable
 
 
-CAPS = {"contract": "0.1", "provider": {"name": "p"}, "provenance": "quotable",
-        "labels": ["public"], "limits": {}}  # fmt: skip
+CAPS = {"contract": "0.2", "provider": {"name": "p"}, "provenance": "quotable",
+        "labels": ["public"], "limits": {}, "index_version": "v1", "supports": {}}  # fmt: skip
 
 
 @pytest.mark.parametrize(
@@ -181,7 +185,9 @@ CAPS = {"contract": "0.1", "provider": {"name": "p"}, "provenance": "quotable",
         {**CAPS, "contract": "1.0"}, {**CAPS, "contract": "1"}, {**CAPS, "contract": "v0.1"},
         {**CAPS, "contract": 0.1}, {k: v for k, v in CAPS.items() if k != "contract"},
         {**CAPS, "provenance": "maybe"}, {**CAPS, "labels": "public"}, {**CAPS, "limits": []},
-        {**CAPS, "provider": None}, [], None,
+        {**CAPS, "provider": None}, [], None, {**CAPS, "contract": "0.2.1"},
+        {k: v for k, v in CAPS.items() if k != "index_version"}, {**CAPS, "index_version": ""},
+        {k: v for k, v in CAPS.items() if k != "supports"}, {**CAPS, "supports": []},
     ],
 )  # fmt: skip
 def test_unit_capabilities_fail_closed(caps):
@@ -242,13 +248,16 @@ class Scripted(GroundClient):
     def __init__(self, outcomes, step=0.0):
         self.now = 0.0
         super().__init__("http://x", TOKEN, clock=self._tick)
-        self.outcomes, self.step, self.sent = list(outcomes), step, []
+        self.outcomes, self.step, self.sent, self.extra = list(outcomes), step, [], []
+        self.bodies = []
 
     def _tick(self):
         return self.now
 
-    def _send(self, method, path, body, timeout):
+    def _send(self, method, path, body, timeout, extra=None):
         self.sent.append((json.loads(body)["deadline_ms"], timeout))
+        self.extra.append(extra)
+        self.bodies.append(body)
         self.now += self.step
         out = self.outcomes.pop(0)
         if isinstance(out, Exception):
@@ -281,12 +290,19 @@ def test_unit_only_a_connect_error_is_retried(why):
     assert len(c.sent) == 1
 
 
-def test_unit_socket_timeout_is_bounded_by_the_deadline_and_the_client_cap():
+def test_unit_socket_timeout_comes_from_the_deadline_not_the_client_cap():
     c = Scripted([body(), body()])
-    c.ground("q", ["public"], 100)
     c.timeout_s = 0.05
-    c.ground("q", ["public"], 100_000)
-    assert c.sent[0][1] == pytest.approx(0.2) and c.sent[1][1] == 0.05
+    c.ground("q", ["public"], 100)
+    c.ground("q", ["public"], 60_000)
+    assert c.sent[0][1] == pytest.approx(0.2) and c.sent[1][1] == pytest.approx(60.1)
+
+
+def test_unit_socket_timeout_is_bounded_by_the_providers_max_deadline():
+    c = Scripted([body()])
+    c.capabilities = {**CAPS, "limits": {"max_deadline_ms": 2000}}
+    c.ground("q", ["public"], 60_000)
+    assert c.sent[0][0] == 60_000 and c.sent[0][1] == pytest.approx(2.1)
 
 
 # --- integration: real HTTP against the fault-injecting fake -----------------------------------
@@ -340,7 +356,7 @@ def test_int_every_fault_is_unavailable_never_none_or_evidence(fake, mode, why):
 
 def test_int_slow_provider_times_out(fake):
     fake.mode, fake.delay = "slow", 2.0
-    assert reason(lambda: ground(client(fake, timeout_s=0.2))) == "timeout"
+    assert reason(lambda: ground(client(fake), deadline_ms=200)) == "timeout"
 
 
 def test_int_provider_slower_than_the_deadline_does_not_hold_the_host(fake):
@@ -355,10 +371,13 @@ def test_edge_deadline_of_one_ms_is_sent_as_one(fake):
     assert fake.requests[0]["deadline_ms"] == 1
 
 
-def test_edge_huge_deadline_is_sent_and_the_client_timeout_still_applies(fake):
-    fake.mode, fake.delay = "slow", 2.0
-    assert reason(lambda: ground(client(fake, timeout_s=0.2), deadline_ms=10**9)) == "timeout"
-    assert fake.requests[0]["deadline_ms"] == 10**9
+def test_edge_huge_deadline_is_sent_and_waits_no_longer_than_the_provider_max(fake):
+    fake.mode, fake.delay, fake.limits = "slow", 2.0, {"max_deadline_ms": 300}
+    c = client(fake, timeout_s=0.2)
+    c.register()
+    start = time.monotonic()
+    assert reason(lambda: ground(c, deadline_ms=10**9)) == "timeout"
+    assert fake.requests[0]["deadline_ms"] == 10**9 and time.monotonic() - start < 1.5
 
 
 def test_int_bad_token_and_invalid_request_are_rejected_not_unavailable(fake):
@@ -386,7 +405,7 @@ def test_int_refused_connection_is_retried_once_then_unavailable(fake):
     fake.stop()
     c = client(fake)
     real, sends = c._send, []
-    c._send = lambda *a: (sends.append(1), real(*a))[1]
+    c._send = lambda *a: (sends.append(1), real(*a))[1]  # positional: extra headers too
     assert reason(lambda: ground(c)) == "connect"
     assert len(sends) == 2
 
@@ -400,7 +419,7 @@ def test_int_5xx_is_not_retried(fake):
 def test_int_register_reads_capabilities(fake):
     c = client(fake)
     assert c.capabilities is None and c.register()["provenance"] == "quotable"
-    assert c.capabilities["contract"] == "0.1"
+    assert c.capabilities["contract"] == "0.2" and c.capabilities["index_version"] == "fake-1"
 
 
 def test_int_register_fails_closed_on_another_major_and_on_a_bad_token(fake):
@@ -499,3 +518,167 @@ def test_edge_bad_max_items_is_refused_before_any_request(fake, bad):
     with pytest.raises(ValueError):
         ground(client(fake), max_items=bad)
     assert fake.calls == 0
+
+
+# --- v0.2 rules: B3 reasons, B4 ids, S1 Retry-After, S2 clamp, S9, S10 -------------------------
+
+
+def test_unit_unknown_reason_is_a_final_none_that_is_never_cached():
+    got = parse_response(none(reason="rate_limited"), PUBLIC, False)
+    assert got.status == "none" and got.reason == "rate_limited"
+    assert not got.cacheable and not got.transient
+
+
+@pytest.mark.parametrize("reason", ["deadline", "step_limit"])
+def test_unit_transient_none_is_marked_for_fall_through(reason):
+    got = parse_response(none(reason=reason), PUBLIC, False)
+    assert got.transient and not got.cacheable
+
+
+def test_unit_degraded_none_is_transient_but_a_degraded_found_is_not():
+    assert parse_response(none(degraded=True), PUBLIC, False).transient
+    assert not parse_response(body(degraded=True), PUBLIC, False).transient
+    assert not parse_response(none(), PUBLIC, False).transient
+
+
+def test_unit_final_reasons_are_cacheable_and_unknown_reply_fields_are_ignored():
+    for why in ("not_in_corpus", "below_gate", "refused", "unanchored", "input_too_long"):
+        assert parse_response(none(reason=why), PUBLIC, False).cacheable
+    got = parse_response(body(notes=["rerank_skipped"], future=1, request_id="r-1"), PUBLIC, False)
+    assert got.status == "found" and got.request_id == "r-1"
+    assert parse_response(body(request_id=7), PUBLIC, False).request_id is None
+
+
+@pytest.mark.parametrize(
+    "bad", ["", "x", "Upper:a", "1a:b", "a:", "a:b c", "a:" + "x" * 201, "a" * 33 + ":b", "a:b\n"]
+)
+def test_unit_evidence_id_must_match_the_namespace_pattern(bad):
+    item = {**evidence("The fee is £12.", ["public"]), "id": bad}
+    assert reason(lambda: parse_response(body(evidence=[item]), PUBLIC, False)) in ("id", "schema")
+
+
+def test_edge_evidence_id_at_the_pattern_limits_is_accepted():
+    item = {**evidence("The fee is £12.", ["public"]), "id": "a:" + "x" * 200}
+    assert parse_response(body(evidence=[item]), PUBLIC, False).status == "found"
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_unit_retry_after_is_kept_on_429_and_503(status):
+    with pytest.raises(ProviderUnavailable) as err:
+        GroundClient("http://x", None)._checked(status, b"", 3)
+    assert err.value.reason == f"http_{status}" and err.value.retry_after_s == 3
+
+
+def test_unit_retry_after_ms_in_the_error_body_is_read_and_the_larger_wins():
+    c = GroundClient("http://x", None)
+    for raw, header, want in [
+        (b'{"error":"busy","retry_after_ms":2500}', None, 2.5),
+        (b'{"error":"busy","retry_after_ms":2500}', 4, 4),
+        (b'{"error":"busy","retry_after_ms":9999999}', None, 60),
+        (b'{"error":"busy","retry_after_ms":-1}', None, None),
+        (b'{"error":"busy","retry_after_ms":"soon"}', None, None),
+        (b"not json", None, None),
+        (b"[1]", None, None),
+        (b"", 5, 5),
+    ]:
+        with pytest.raises(ProviderUnavailable) as err:
+            c._checked(429, raw, header)
+        assert err.value.retry_after_s == want, raw
+
+
+def test_unit_other_errors_carry_no_retry_after():
+    with pytest.raises(ProviderUnavailable) as err:
+        GroundClient("http://x", None)._checked(500, b'{"retry_after_ms":1000}', None)
+    assert err.value.retry_after_s is None
+
+
+def test_unit_max_items_is_clamped_to_the_declared_limit():
+    c = Scripted([body(), body(), body(), body()])
+    c.capabilities = {**CAPS, "limits": {"max_items": 3}}
+    c.ground("q", ["public"], 1000, max_items=8)
+    c.ground("q", ["public"], 1000, max_items=2)
+    c.ground("q", ["public"], 1000)
+    c.capabilities = {**CAPS, "limits": {}}
+    c.ground("q", ["public"], 1000, max_items=8)
+    sent = [json.loads(b).get("max_items") for b in c.bodies]
+    assert sent == [3, 2, None, 8]
+
+
+TP = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+
+
+def test_unit_a_traceparent_is_sent_and_a_fresh_one_is_made_when_absent():
+    c = Scripted([body(), body(), body()])
+    c.ground("q", ["public"], 1000)
+    c.ground("q", ["public"], 1000, traceparent=TP, tracestate="a=b")
+    c.ground("q", ["public"], 1000)
+    first, second, third = c.extra
+    assert re.fullmatch(r"00-[0-9a-f]{32}-[0-9a-f]{16}-01", first["traceparent"])
+    assert second == {"traceparent": TP, "tracestate": "a=b"}
+    assert "tracestate" not in first and third["traceparent"] != first["traceparent"]
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [{"traceparent": "garbage"}, {"traceparent": TP + "\r\nX: y"}, {"tracestate": "a=b\r\nX: y"},
+     {"tracestate": ""}, {"tracestate": "x" * 513}],
+)  # fmt: skip
+def test_edge_a_bad_trace_header_fails_before_any_request(kw):
+    c = Scripted([body()])
+    with pytest.raises(ValueError):
+        c.ground("q", ["public"], 1000, **kw)
+    assert c.sent == []
+
+
+def test_int_traceparent_reaches_the_provider(fake):
+    ground(client(fake), traceparent=TP)
+    ground(client(fake))
+    assert fake.headers[0]["traceparent"] == TP
+    assert TRACEPARENT_RE.fullmatch(fake.headers[1]["traceparent"])
+
+
+def test_int_max_items_is_clamped_by_the_declared_limit(fake):
+    c = client(fake)
+    c.register()
+    ground(c, max_items=50)
+    assert fake.requests[0]["max_items"] == 5
+
+
+@pytest.mark.parametrize("mode, want", [("5xx", None), ("retry_after_503", 2), ("429", 1),
+                                        ("retry_after_body", 2.5)])  # fmt: skip
+def test_int_retry_after_travels_from_the_provider(fake, mode, want):
+    fake.mode = mode
+    with pytest.raises(ProviderUnavailable) as err:
+        ground(client(fake))
+    assert err.value.retry_after_s == want
+
+
+def test_int_other_4xx_is_a_config_error_for_the_router(fake):
+    fake.mode = "reject_403"
+    with pytest.raises(ProviderRejected) as err:
+        ground(client(fake))
+    assert err.value.status == 403
+
+
+def test_int_unknown_reason_and_transient_none_over_http(fake):
+    fake.mode = "unknown_reason"
+    got = ground(client(fake))
+    assert got.status == "none" and not got.cacheable and not got.transient
+    fake.mode = "transient_none"
+    got = ground(client(fake))
+    assert got.transient and not got.cacheable
+
+
+@pytest.mark.parametrize("mode", ["bad_id"])
+def test_int_a_bad_evidence_id_is_unavailable(fake, mode):
+    fake.mode = mode
+    assert reason(lambda: ground(client(fake))) == "id"
+
+
+def test_int_register_refuses_a_provider_without_index_version_or_supports(fake):
+    fake.index_version, fake.supports = "", {}
+    with pytest.raises(ContractMismatch):
+        client(fake).register()
+    fake.index_version, fake.supports = "v1", []
+    with pytest.raises(ContractMismatch):
+        client(fake).register()
