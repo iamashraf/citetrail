@@ -1,6 +1,7 @@
 """The /v1/ground call: evidence for a host, never prose. The host decides labels and editions."""
 
 import hashlib
+import re
 import unicodedata
 from datetime import date
 from importlib.metadata import version
@@ -21,12 +22,43 @@ REASONS = {
 }
 
 
+# final: a decline about the corpus, safe to cache. transient: says nothing about the corpus, so a
+# host falls through to another provider and never caches it.
+FINAL_REASONS = frozenset(
+    {"not_in_corpus", "below_gate", "refused", "unanchored", "input_too_long"}
+)
+TRANSIENT_REASONS = frozenset({"deadline", "step_limit"})
+MAX_PATH_CHARS = 160  # leaves room for "@date#sN" inside the 200-char id body
+_ID_BAD = re.compile(r"[^A-Za-z0-9._:/-]")  # also "@" and "#": they separate the date and span
+_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
 def normalise(text: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", text).split())
 
 
+def evidence_id(path: str, effective_date: str = "", span: int | None = None) -> str:
+    """citetrail:<relative path>@<date>[#s<n>]. The whole path, so cards/fees.md and loans/fees.md
+    differ. A path with characters outside the id alphabet (or too long) is cleaned and gets a
+    short hash of the original, so two different paths still give two ids."""
+    path = path.lstrip("/").removesuffix(".md")
+    clean = _ID_BAD.sub("_", path)
+    if clean != path or len(clean) > MAX_PATH_CHARS:
+        clean = f"{clean[: MAX_PATH_CHARS - 9]}-{hashlib.sha256(path.encode()).hexdigest()[:8]}"
+    date_part = f"@{effective_date}" if _DATE.fullmatch(effective_date or "") else ""
+    return f"{PROVIDER['name']}:{clean}{date_part}" + (f"#s{span}" if span is not None else "")
+
+
 def ground(backend: KnowledgeBackend, request: dict) -> dict:
     """request is already validated. Raises KnowledgeUnavailable when the backend cannot run."""
+    response = {
+        "status": "none",
+        "evidence": [],
+        "index_version": backend.bundle.index_version,
+        "provider": PROVIDER,
+    }
+    if request["deadline_ms"] <= 0:  # the host's time went before the call began
+        return {**response, "reason": "deadline"}
     as_of = request.get("as_of")
     result = backend.answer(
         request["query"],
@@ -35,20 +67,23 @@ def ground(backend: KnowledgeBackend, request: dict) -> dict:
         include_superseded=request.get("include_superseded", False),
         deadline_ms=request["deadline_ms"],
     )
-    response = {
-        "status": "none" if result.declined else "found",
-        "evidence": [],
-        "index_version": backend.bundle.index_version,
-        "provider": PROVIDER,
-    }
-    if result.declined:
-        response["reason"] = REASONS[result.failures[0]]
-        return response
-    for c in result.citations[: request.get("max_items") or MAX_ITEMS]:
+    if result.declined:  # an unknown code is still a decline, never an outage
+        code = result.failures[0] if result.failures else ""
+        return {**response, "reason": REASONS.get(code, "below_gate")}
+    response["status"] = "found"
+    limit = min(request.get("max_items") or MAX_ITEMS, MAX_ITEMS)  # clamped, never rejected
+    if len(result.citations) > limit:
+        response["notes"] = ["truncated"]
+    seen = set()
+    for c in result.citations[:limit]:
         text = normalise(c.text)
+        eid = evidence_id(c.path or c.document, c.effective_date)
+        if eid in seen:  # ids are unique within a response
+            continue
+        seen.add(eid)
         response["evidence"].append(
             {
-                "id": f"citetrail:{c.document}@{c.effective_date}",
+                "id": eid,
                 "text": text,
                 "sha256": hashlib.sha256(text.encode()).hexdigest(),
                 "document_id": c.document,

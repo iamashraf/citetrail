@@ -277,7 +277,7 @@ def test_case_a_public_question_is_ok_with_a_namespaced_passage_from_a_public_do
     got = up.ask(PUBLIC_Q, op="client")["ok"]  # the worker's own client, which checks the shape
     assert got["status"] == "ok"
     (p,) = got["passages"]
-    assert p["passage_id"].startswith("citetrail:fees-cards@")
+    assert p["passage_id"].startswith("citetrail:fees/fees-cards@")
     assert "2.75%" in p["text"] and p["superseded_by"] is None
     (sent,) = up.ct.seen
     assert set(sent["labels"]) == {"public"} and sent["max_items"] == 3  # top_k default
@@ -321,7 +321,7 @@ class TestAgentScope:
     def test_the_scoped_agent_reads_its_own_doc_and_others_do_not(self, scoped):
         own = scoped.ask(SCOPED_Q, state_agent="lost_card")["json"]
         assert own["status"] == "ok" and own["passages"][0]["passage_id"].startswith(
-            "citetrail:scoped@"
+            "citetrail:docs/scoped@"
         )
         for named in (
             "other_agent",
