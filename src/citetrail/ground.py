@@ -5,6 +5,7 @@ import unicodedata
 from datetime import date
 from importlib.metadata import version
 
+from citetrail import rails
 from citetrail.contract import KnowledgeBackend
 
 MAX_ITEMS = 5
@@ -25,9 +26,17 @@ def normalise(text: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", text).split())
 
 
-def ground(backend: KnowledgeBackend, request: dict) -> dict:
+def ground(backend: KnowledgeBackend, request: dict, rail=rails.check) -> dict:
     """request is already validated. Raises KnowledgeUnavailable when the backend cannot run."""
     as_of = request.get("as_of")
+    if rule := rail(request["query"]):  # a refusal is an answer, never an error
+        return {
+            "status": "none",
+            "reason": "input_too_long" if rule == "length" else "refused",
+            "evidence": [],
+            "index_version": backend.bundle.index_version,
+            "provider": PROVIDER,
+        }
     result = backend.answer(
         request["query"],
         labels=frozenset(request["labels"]),

@@ -412,7 +412,7 @@ def test_int_nothing_about_the_question_is_logged_or_echoed(serve, capsys):
 
 def test_int_unicode_question_reaches_the_model_unchanged(serve):
     model, _, url = serve()
-    for query in ("مرحبا؟", "fee" + chr(0x200B) + "s?", "😀 fee?", "late" + chr(0x202E) + "fee"):
+    for query in ("مرحبا؟", "fee" + chr(0x200B) + "s?", "😀 fee?"):  # bidi: see test_rails
         r = post(url, {**GOOD, "query": query})
         assert r.status_code == 200
         assert any(query in s for s in model.shown)
