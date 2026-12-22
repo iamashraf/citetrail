@@ -140,7 +140,12 @@ class Store:
         except BaseException:
             # the rename is the commit point, whatever raised: ask the disk, not a flag
             if self.source.resolve() == gen.resolve():
-                self.gens.commit(previous)  # if this fails too, source keeps naming gen
+                try:
+                    self.gens.commit(previous)
+                except BaseException:  # source keeps naming gen: serve it, a retry is a noop
+                    self.bundle = fresh
+                    self._changed()
+                    raise
             self._discard(gen, final if created else None)
             raise
         if dry_run:

@@ -213,9 +213,10 @@ def _point(out: Path, final: Path) -> None:
 def sweep(out: Path) -> None:
     """Remove what a crashed build left behind. The caller holds the source lock."""
     for stray in (*out.parent.glob(f"{out.name}.tmp-*"), *out.parent.glob(f"{out.name}.link-*")):
-        shutil.rmtree(stray, ignore_errors=True) if stray.is_dir() else stray.unlink(
-            missing_ok=True
-        )
+        if stray.is_dir() and not stray.is_symlink():
+            shutil.rmtree(stray, ignore_errors=True)
+        else:
+            stray.unlink(missing_ok=True)  # a link left by a kill inside _point
 
 
 def prepare(source: Path, out: Path) -> tuple[Path, bool, int]:
