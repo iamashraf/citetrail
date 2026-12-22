@@ -16,16 +16,11 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from citetrail import documents_api, telemetry
-from citetrail.bundle import concept_labels
+from citetrail.capabilities import capabilities
 from citetrail.contract import KnowledgeBackend
 from citetrail.errors import Invalid, Unsupported
-from citetrail.ground import MAX_ITEMS, PROVIDER, ground, normalise
-from citetrail.ground_request import (
-    MAX_BODY_BYTES,
-    MAX_DEADLINE_MS,
-    MAX_QUERY_CHARS,
-    validate,
-)
+from citetrail.ground import ground
+from citetrail.ground_request import MAX_BODY_BYTES, MAX_DEADLINE_MS, validate  # noqa: F401
 from citetrail.ingest import Store
 
 HOST = "127.0.0.1"
@@ -59,30 +54,6 @@ class IdentityRefused(Exception):
 def san_allowed(cert: dict, allowed) -> bool:
     """True if the cert's subjectAltName holds a URI equal to an allowed value. Exact match only."""
     return any(kind == "URI" and value in allowed for kind, value in cert.get("subjectAltName", ()))
-
-
-def capabilities(
-    backend: KnowledgeBackend, max_concurrency: int, store: Store | None = None
-) -> dict:
-    concepts = backend.bundle.concepts.values()
-    return {
-        "contract": "0.2",
-        "provider": PROVIDER,
-        "index_version": backend.bundle.index_version,
-        "provenance": "quotable",
-        "labels": sorted(set().union(*(concept_labels(c) for c in concepts))),
-        "tags": [],
-        "limits": {
-            "max_query_chars": MAX_QUERY_CHARS,
-            "max_items": MAX_ITEMS,
-            "max_item_chars": max((len(normalise(c.body)) for c in concepts), default=0),
-            "max_deadline_ms": MAX_DEADLINE_MS,
-            "max_body_bytes": MAX_BODY_BYTES,
-            "max_concurrency": max_concurrency,
-        },
-        "supports": {"draft": False, "as_of": True, "include_superseded": True, "tags": False},
-        "p95_ms": None,  # not measured yet
-    }
 
 
 def ready(server) -> bool:

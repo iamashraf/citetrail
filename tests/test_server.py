@@ -204,7 +204,7 @@ def test_int_health_and_ready_need_no_token(serve):
 def test_int_capabilities(serve):
     _, _, url = serve(cap=3)
     caps = get(url, "/v1/capabilities").json()
-    assert caps["contract"] == "0.2" and caps["provenance"] == "quotable"
+    assert caps["contract"] == "0.3" and caps["provenance"] == "quotable"
     assert caps["labels"] == ["Public", "public", "verified"] and caps["tags"] == []
     assert caps["supports"] == {
         "draft": False, "as_of": True, "include_superseded": True, "tags": False,

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import ssl
 import threading
 
@@ -471,3 +472,28 @@ def test_list_filters_and_bad_filters(api):
     assert (
         api.call("GET", "/v1/documents?updated_since=yesterday").json()["field"] == "updated_since"
     )
+
+
+# --- capabilities ----------------------------------------------------------------------------
+
+
+def test_ingest_off_declares_it_and_no_write_limits(start):
+    caps = start(write_token=None).caps().json()
+    assert caps["contract"] == "0.3"
+    assert "ingest" not in caps["supports"] and "ingest_async" not in caps["supports"]
+    assert "max_document_bytes" not in caps["limits"] and "ingest_labels" not in caps
+
+
+def test_ingest_on_declares_limits_id_rules_and_labels(start):
+    api = start(allowed_labels=frozenset({"verified", "public"}), max_document_bytes=1000)
+    caps = api.caps().json()
+    assert caps["supports"]["ingest"] is True and caps["supports"]["ingest_async"] is False
+    limits = caps["limits"]
+    assert limits["max_document_bytes"] == 1000 and limits["max_documents"] == 1000
+    assert limits["max_ingest_body_bytes"] == 1000 + 16 * 1024
+    assert sorted(limits["reserved_ids"]) == ["index", "log", "readme"]
+    pattern = re.compile(limits["document_id_pattern"])
+    assert pattern.fullmatch("fees-cards-2026") and not pattern.fullmatch("Fees")
+    assert caps["ingest_labels"] == ["public", "verified"]
+    assert api.put().status_code == 200  # an id the pattern accepts is not refused
+    assert api.caps().json()["labels"] == ["public"]  # labels now come from the new bundle

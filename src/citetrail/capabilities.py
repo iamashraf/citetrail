@@ -1,0 +1,48 @@
+"""GET /v1/capabilities: what this provider is, what it holds and what it accepts."""
+
+from citetrail.bundle import DOC_ID, RESERVED, concept_labels
+from citetrail.contract import KnowledgeBackend
+from citetrail.ground import MAX_ITEMS, PROVIDER, normalise
+from citetrail.ground_request import MAX_BODY_BYTES, MAX_DEADLINE_MS, MAX_QUERY_CHARS
+from citetrail.ingest import Store
+
+CONTRACT = "0.3"  # read paths are unchanged from 0.2: a 0.2 host keeps working
+
+
+def capabilities(
+    backend: KnowledgeBackend, max_concurrency: int, store: Store | None = None
+) -> dict:
+    """supports.ingest is present and true only when a store (a write token) is configured."""
+    concepts = backend.bundle.concepts.values()
+    caps = {
+        "contract": CONTRACT,
+        "provider": PROVIDER,
+        "index_version": backend.bundle.index_version,
+        "provenance": "quotable",
+        "labels": sorted(set().union(*(concept_labels(c) for c in concepts))),
+        "tags": [],
+        "limits": {
+            "max_query_chars": MAX_QUERY_CHARS,
+            "max_items": MAX_ITEMS,
+            "max_item_chars": max((len(normalise(c.body)) for c in concepts), default=0),
+            "max_deadline_ms": MAX_DEADLINE_MS,
+            "max_body_bytes": MAX_BODY_BYTES,
+            "max_concurrency": max_concurrency,
+        },
+        "supports": {
+            "draft": False, "as_of": True, "include_superseded": True, "tags": False,
+        },
+        "p95_ms": None,  # not measured yet
+    }  # fmt: skip
+    if store is not None:  # absent means read-only, so a 0.2 host sees what it saw before
+        caps["supports"] |= {"ingest": True, "ingest_async": False}
+        caps["limits"] |= {
+            "max_document_bytes": store.max_bytes,
+            "max_documents": store.max_documents,
+            "max_ingest_body_bytes": store.max_body,
+            "document_id_pattern": DOC_ID.pattern,
+            "reserved_ids": sorted(RESERVED),
+        }
+        if store.allowed is not None:
+            caps["ingest_labels"] = sorted(store.allowed)
+    return caps
