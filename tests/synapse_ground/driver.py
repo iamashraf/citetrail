@@ -138,12 +138,18 @@ def main() -> None:
             return await asyncio.gather(*(post(q) for q in cmd["queries"]))
         return await post(cmd["query"])
 
+    async def settle():
+        """Wait for every task the request left behind, such as a capabilities refresh."""
+        later = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+        if later:
+            await asyncio.wait(later, timeout=10)
+
     for line in sys.stdin:
         cmd = json.loads(line)
         if cmd["op"] == "quit":
             break
         out = loop.run_until_complete(handle(cmd))
-        loop.run_until_complete(asyncio.sleep(0.1))  # let a background capabilities fetch finish
+        loop.run_until_complete(settle())  # let a background capabilities fetch finish
         print(json.dumps(out), file=proto, flush=True)
 
 

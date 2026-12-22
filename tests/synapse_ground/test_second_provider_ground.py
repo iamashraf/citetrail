@@ -221,6 +221,6 @@ def test_a_none_from_the_provider_is_final_the_builtin_is_not_asked(second):
 
 
 def test_the_slow_provider_times_out_inside_the_worker_budget_and_counts_one_failure(second):
-    rig, fake = second(mode="slow", delay=3.0)
+    rig, fake = second(mode="slow", delay=30.0)
     unavailable(rig.ask(Q))
     assert rig.breaker()["failures"] == 1
