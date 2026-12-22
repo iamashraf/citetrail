@@ -189,6 +189,21 @@ def parse_capabilities(raw: bytes) -> dict:
     return caps
 
 
+def _check_ground_args(query, labels, deadline_ms, max_items, traceparent, tracestate) -> None:
+    if not isinstance(query, str) or not query.strip():
+        raise ValueError("query must be a non-empty string")
+    if not labels or not all(isinstance(x, str) and x for x in labels):
+        raise ValueError("labels must be a non-empty list of strings")
+    if type(deadline_ms) is not int or deadline_ms < 1:
+        raise ValueError("deadline_ms must be an integer of at least 1")
+    if max_items is not None and (type(max_items) is not int or max_items < 1):
+        raise ValueError("max_items must be an integer of at least 1")
+    if traceparent is not None and not TRACEPARENT_RE.fullmatch(traceparent):
+        raise ValueError("traceparent must be a W3C traceparent")
+    if tracestate is not None and not re.fullmatch(r"[\x20-\x7e]{1,512}", tracestate):
+        raise ValueError("tracestate must be printable ASCII, at most 512 chars")
+
+
 class GroundClient:
     def __init__(
         self, url: str, token: str | None, timeout_s: float = 5.0, max_body: int = MAX_BODY_BYTES,
@@ -215,17 +230,39 @@ class GroundClient:
         self.max_body, self.clock = max_body, clock
         self.capabilities: dict | None = None
 
+    def _connection(self, timeout: float) -> http.client.HTTPConnection:
+        if self._parts.scheme == "https":
+            return http.client.HTTPSConnection(
+                self._host, self._parts.port, timeout=timeout, context=self.ssl_context
+            )
+        return http.client.HTTPConnection(self._host, self._parts.port, timeout=timeout)
+
+    def _headers(self, has_body: bool, extra: dict | None) -> dict:
+        headers = {"Accept": "application/json", **(extra or {})}
+        if self.token is not None:
+            headers["Authorization"] = f"Bearer {self.token}"
+        if has_body:
+            headers["Content-Type"] = "application/json"
+        return headers
+
+    def _read(self, resp: http.client.HTTPResponse) -> _Resp:
+        """The status and body, refusing one over max_body; Retry-After is capped."""
+        length = resp.getheader("Content-Length", "")
+        if length.isdigit() and int(length) > self.max_body:
+            raise _bad("oversize")
+        data = resp.read(self.max_body + 1)
+        if len(data) > self.max_body:
+            raise _bad("oversize")
+        out = _Resp((resp.status, data))
+        retry = resp.getheader("Retry-After", "")
+        if retry.isdigit():
+            out.retry_after = min(int(retry), MAX_RETRY_AFTER_S)
+        return out
+
     def _send(
         self, method: str, path: str, body: bytes | None, timeout: float, extra: dict | None = None
     ) -> tuple[int, bytes]:
-        parts = self._parts
-        conn: http.client.HTTPConnection
-        if parts.scheme == "https":
-            conn = http.client.HTTPSConnection(
-                self._host, parts.port, timeout=timeout, context=self.ssl_context
-            )
-        else:
-            conn = http.client.HTTPConnection(self._host, parts.port, timeout=timeout)
+        conn = self._connection(timeout)
         # one wall-clock budget for connect, send and every read: a slow drip cannot outlast it
         end = time.monotonic() + timeout
         lock, expired = threading.Lock(), []
@@ -240,11 +277,7 @@ class GroundClient:
         watchdog = threading.Timer(timeout, expire)
         watchdog.daemon = True
         watchdog.start()
-        headers = {"Accept": "application/json", **(extra or {})}
-        if self.token is not None:
-            headers["Authorization"] = f"Bearer {self.token}"
-        if body is not None:
-            headers["Content-Type"] = "application/json"
+        headers = self._headers(body is not None, extra)
         try:
             try:
                 conn.connect()
@@ -259,18 +292,7 @@ class GroundClient:
                     raise _bad("timeout")
                 conn.sock.settimeout(end - time.monotonic())
             conn.request(method, path, body, headers)
-            resp = conn.getresponse()
-            length = resp.getheader("Content-Length", "")
-            if length.isdigit() and int(length) > self.max_body:
-                raise _bad("oversize")
-            data = resp.read(self.max_body + 1)
-            if len(data) > self.max_body:
-                raise _bad("oversize")
-            out = _Resp((resp.status, data))
-            retry = resp.getheader("Retry-After", "")
-            if retry.isdigit():
-                out.retry_after = min(int(retry), MAX_RETRY_AFTER_S)
-            return out
+            return self._read(conn.getresponse())
         except TimeoutError:
             raise _bad("timeout") from None
         except ssl.SSLError:  # TLS 1.3: a refused client cert shows up on first read
@@ -324,18 +346,7 @@ class GroundClient:
         traceparent: str | None = None,
         tracestate: str | None = None,
     ) -> Result:
-        if not isinstance(query, str) or not query.strip():
-            raise ValueError("query must be a non-empty string")
-        if not labels or not all(isinstance(x, str) and x for x in labels):
-            raise ValueError("labels must be a non-empty list of strings")
-        if type(deadline_ms) is not int or deadline_ms < 1:
-            raise ValueError("deadline_ms must be an integer of at least 1")
-        if max_items is not None and (type(max_items) is not int or max_items < 1):
-            raise ValueError("max_items must be an integer of at least 1")
-        if traceparent is not None and not TRACEPARENT_RE.fullmatch(traceparent):
-            raise ValueError("traceparent must be a W3C traceparent")
-        if tracestate is not None and not re.fullmatch(r"[\x20-\x7e]{1,512}", tracestate):
-            raise ValueError("tracestate must be printable ASCII, at most 512 chars")
+        _check_ground_args(query, labels, deadline_ms, max_items, traceparent, tracestate)
         trace = {"traceparent": traceparent or new_traceparent()}
         if tracestate:
             trace["tracestate"] = tracestate
