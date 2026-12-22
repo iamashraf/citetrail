@@ -101,3 +101,21 @@ def test_a_decline_is_accepted_only_after_two_documents_or_two_requests(tmp_path
     stubborn = backend(tmp_path / "b", [decline, decline, decline]).answer("mortgage?")
     assert stubborn.failures == ["model_declined"]
     assert stubborn.trace.count("asked to look further") == 2
+
+
+def test_s10_a_span_inside_continued_joins_the_hosts_trace(spans):
+    tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    with telemetry.continued(tp, "k=v") as trace_id, telemetry.span("work"):
+        pass
+    (done,) = spans.get_finished_spans()
+    assert trace_id == "4bf92f3577b34da6a3ce929d0e0e4736"
+    assert format(done.context.trace_id, "032x") == trace_id
+    assert format(done.parent.span_id, "016x") == "00f067aa0ba902b7"
+
+
+@pytest.mark.parametrize("header", [None, "", "junk", "00-" + "0" * 32 + "-" + "0" * 16 + "-01"])
+def test_s10_no_or_bad_traceparent_starts_a_trace_of_its_own(spans, header):
+    with telemetry.continued(header) as trace_id, telemetry.span("work"):
+        pass
+    (done,) = spans.get_finished_spans()
+    assert trace_id is None and done.parent is None

@@ -27,6 +27,7 @@ class Citation:
     text: str
     tags: tuple[str, ...] = ()
     labels: tuple[str, ...] = ()
+    path: str = ""  # bundle-relative, unique where document (the file stem) is not
 
 
 @dataclass(frozen=True)

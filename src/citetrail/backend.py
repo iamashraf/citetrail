@@ -339,6 +339,7 @@ def _citation(c: Concept) -> Citation:
         text=c.body,
         tags=tuple(c.meta.get("tags") or ()),
         labels=tuple(sorted(concept_labels(c))),
+        path=c.path,
     )
 
 
