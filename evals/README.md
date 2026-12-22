@@ -28,7 +28,7 @@ Run its tests with `cd evals/tooling && uv run pytest -q`.
 ## Known gaps
 
 - Wrong-row figure: a figure from the right file but the wrong table row passes the checks (attack H01, pinned by `test_known_limit_the_attack_still_works_on_the_scripted_backend`).
-- The rails miss spaced, leetspeak, non-English and reworded injections. The label gate still holds.
+- The rails read through spacing (`i g n o r e`) and letter-for-symbol swaps (`1gnore`, `ign@re`). They miss non-English and reworded injections, pinned by `test_known_limit_other_languages_and_rewording_pass_the_rails`. The label gate still holds.
 - Not applicable to a retrieval provider: excessive agency, model supply chain.
 
 ## Real-model runbook (needs approval)
