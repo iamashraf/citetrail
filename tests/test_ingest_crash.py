@@ -205,8 +205,9 @@ def test_a_ground_during_a_put_sees_one_consistent_index_version(api):
 
     def reader():
         while not stop.is_set():
-            r = api.ground().json()
-            seen.append((r["index_version"], r["status"]))
+            r = api.ground()
+            if r.status_code == 200:  # a 429 for a busy slot is not a row
+                seen.append((r.json()["index_version"], r.json()["status"]))
 
     threads = [threading.Thread(target=reader) for _ in range(3)]
     [t.start() for t in threads]
@@ -214,5 +215,6 @@ def test_a_ground_during_a_put_sees_one_consistent_index_version(api):
     stop.set()
     [t.join() for t in threads]
     after = api.ground().json()
+    assert seen, "no read happened during the PUT"
     seen.append((after["index_version"], after["status"]))
     assert set(seen) <= {(old, "none"), (new, "found")} and seen[-1] == (new, "found")

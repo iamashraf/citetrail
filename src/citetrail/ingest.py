@@ -11,7 +11,6 @@ A withdrawn id is final: a tombstone, never reused. An edition is one PUT with s
 document is applied and the old ones are tombstoned in one commit, under one index_version.
 """
 
-import contextlib
 import json
 import shutil
 from collections.abc import Callable
@@ -124,7 +123,7 @@ class Store:
         """
         previous = self.source.resolve()
         gen = self.gens.stage(changes)
-        final, created, committed = None, False, False
+        final, created = None, False
         try:
             try:
                 final, created, _ = okf.prepare(gen, self.out)
@@ -136,13 +135,12 @@ class Store:
                 write_file(gen / "manifest.json", json.dumps(manifest, sort_keys=True).encode())
                 fsync_dir(gen)
                 self.gens.commit(gen)
-                committed = True
                 okf.publish(self.out, final)
                 self.bundle = fresh
         except BaseException:
-            if committed:
-                with contextlib.suppress(OSError):  # a restart finishes it from the new generation
-                    self.gens.commit(previous)
+            # the rename is the commit point, whatever raised: ask the disk, not a flag
+            if self.source.resolve() == gen.resolve():
+                self.gens.commit(previous)  # if this fails too, source keeps naming gen
             self._discard(gen, final if created else None)
             raise
         if dry_run:
