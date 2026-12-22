@@ -1,0 +1,182 @@
+"""Build an OKF v0.3 bundle from the bank's Markdown documents, and load one."""
+
+import posixpath
+import re
+import shutil
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from pathlib import Path
+from urllib.parse import unquote
+
+import yaml
+
+RELATED = "\n# Related\n\n"  # appended after the verbatim source body
+SECTIONS = {
+    "products": "Accounts, cards, loans, mortgages, savings, offers and eligibility criteria.",
+    "fees": "Fee schedules, current and superseded editions.",
+    "guides": "How to do things, opening hours and contact details.",
+    "policies": "Complaints, disputes, fraud, lost cards, privacy and account closure.",
+}
+BY_PREFIX = {
+    "fees-": ("fees", "Fee Schedule"),
+    "guide-": ("guides", "Guide"),
+    "policy-": ("policies", "Policy"),
+}
+
+
+@dataclass
+class Concept:
+    path: str  # bundle-relative, e.g. fees/fees-cards.md
+    meta: dict
+    body: str  # without the generated Related section
+
+
+def split_front_matter(text: str) -> tuple[dict, str]:
+    match = re.match(r"---\n(.*?\n)---\n", text, re.S)
+    if not match:
+        return {}, text
+    return yaml.safe_load(match[1]) or {}, text[match.end() :]
+
+
+def _read(path: Path) -> str:
+    return path.read_bytes().decode()  # no newline translation: bodies are copied exactly
+
+
+def _write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(text.encode())
+
+
+def _front(meta: dict) -> str:
+    return "---\n" + yaml.safe_dump(meta, sort_keys=False, allow_unicode=True, width=1000) + "---\n"
+
+
+def _entry(title: str, path: str, description: str) -> str:
+    return f"* [{title}](/{path}) - {description}\n"
+
+
+def build(source: Path, out: Path) -> int:
+    """Write one concept per source document that has front matter. Returns the concept count."""
+    docs = {}
+    for src in sorted(source.glob("*.md")):
+        meta, body = split_front_matter(_read(src))
+        if not meta:  # README.md describes the folder
+            continue
+        if RELATED in body:
+            raise ValueError(f"{src.name}: already has a Related section")
+        section, kind = next(
+            (v for k, v in BY_PREFIX.items() if src.stem.startswith(k)), ("products", "Product")
+        )
+        title = re.search(r"^# (.+)$", body, re.M)[1].strip()
+        description = re.search(r"^# .+\n\n(.+)$", body, re.M)[1].strip()
+        # the first paragraph alone does not say which facts a file holds
+        headings = "; ".join(h.strip() for h in re.findall(r"^##+ (.+)$", body, re.M))
+        if headings:
+            description += f" Sections: {headings}."
+        docs[src.stem] = (f"{section}/{src.name}", kind, title, description, meta, body)
+
+    if out.exists() and any(out.iterdir()):
+        index = out / "index.md"
+        if not index.exists() or "okf_version" not in split_front_matter(_read(index))[0]:
+            raise ValueError(f"{out} is not empty and is not a bundle; refusing to replace it")
+        shutil.rmtree(out)
+
+    tags = {s: re.findall(r"[^,\s]+", str(d[4].get("tags", ""))) for s, d in docs.items()}
+    for stem, (path, kind, title, description, meta, body) in docs.items():
+        newer = meta.get("superseded_by")
+        front = {"type": kind, "title": title, "description": description, "tags": tags[stem]}
+        front["status"] = "deprecated" if newer else "stable"
+        if newer:
+            front["superseded_by"] = "/" + docs[newer][0]
+        # No `verified` or `stale_after`: the sources give neither, and the spec says do not invent.
+        front["generated"] = {"by": "citetrail/0.1.0"}
+        front["sources"] = [{"resource": f"urn:synapse-docs:{stem}", "title": title}]
+        for key in ("audience", "approved_by", "effective_date"):
+            front[f"x-synapse-{key}"] = str(meta.get(key, ""))
+
+        links = [newer] if newer else []
+        links += [s for s, d in docs.items() if d[4].get("superseded_by") == stem]
+        shared = sorted(
+            (-len(set(tags[stem]) & set(tags[s])), s) for s in docs if s != stem and s not in links
+        )
+        links += [s for score, s in shared if score][:4]
+        related = "".join(f"* [{docs[s][2]}](/{docs[s][0]})\n" for s in links)
+        _write(out / path, _front(front) + body + (RELATED + related if related else ""))
+
+    for section in SECTIONS:
+        current, old = [], []
+        for path, _, title, description, meta, _ in docs.values():
+            if path.startswith(section + "/"):
+                (old if meta.get("superseded_by") else current).append(
+                    _entry(title, path, description)
+                )
+        text = f"# {section.title()}\n\n" + "".join(current)
+        if old:
+            text += "\n# Superseded editions\n\n" + "".join(old)
+        _write(out / section / "index.md", text)
+
+    root = {
+        "okf_version": "0.3",
+        "title": "Synapse Bank knowledge",
+        "description": "Products, fees, guides and policies of the fictional Synapse Bank.",
+    }
+    entries = "".join(_entry(s.title(), f"{s}/index.md", d) for s, d in SECTIONS.items())
+    _write(out / "index.md", _front(root) + "# Sections\n\n" + entries)
+    return len(docs)
+
+
+class Bundle:
+    """Every Markdown file of a bundle, held in memory: nothing outside the root can be read."""
+
+    def __init__(self, root: Path):
+        if not (root / "index.md").is_file():
+            raise FileNotFoundError(f"no bundle at {root}; run: citetrail build")
+        base = root.resolve()
+        self.concepts: dict[str, Concept] = {}
+        self.indexes: dict[str, str] = {}
+        for file in sorted(root.rglob("*.md")):
+            rel = file.relative_to(root)
+            if any(p.startswith(".") for p in rel.parts) or not file.resolve().is_relative_to(base):
+                continue
+            path, text = rel.as_posix(), _read(file)
+            if rel.name == "index.md":
+                self.indexes[path] = split_front_matter(text)[1]
+            elif rel.name != "log.md":
+                meta, body = split_front_matter(text)
+                if isinstance(meta, dict) and meta.get("type"):
+                    self.concepts[path] = Concept(path, meta, body.split(RELATED)[0])
+                    self.concepts[path].meta["x-related"] = body.partition(RELATED)[2]
+
+    def resolve(self, target: str, from_path: str = "index.md") -> str | None:
+        """OKF §6: a leading / is the bundle root, anything else is relative to the file."""
+        target = unquote(target.split("#")[0].strip())
+        if not target or ":" in target:
+            return None
+        if not target.startswith("/"):
+            target = posixpath.join(posixpath.dirname(from_path), target)
+        path = posixpath.normpath(target.lstrip("/"))
+        for candidate in (path, posixpath.join(path, "index.md")):
+            if candidate in self.concepts or candidate in self.indexes:
+                return candidate
+        return None
+
+
+def is_stale(value: object, now: datetime) -> bool:
+    """OKF §5.5: absent is not stale; a value that cannot be parsed is never fresh."""
+    if value in (None, ""):
+        return False
+    try:
+        if isinstance(value, str):  # date only is 10 characters
+            value = (date if len(value) == 10 else datetime).fromisoformat(value)
+        if not isinstance(value, datetime):
+            value = datetime(value.year, value.month, value.day, tzinfo=UTC)
+        return now >= value
+    except ValueError, TypeError, AttributeError:
+        return True
+
+
+def edition_year(concept: Concept) -> int | None:
+    try:
+        return date.fromisoformat(str(concept.meta.get("x-synapse-effective_date"))).year
+    except ValueError:
+        return None

@@ -1,0 +1,48 @@
+"""The knowledge-backend contract: question in; a grounded answer or a decline, with citations, out.
+
+Standard library only and nothing backend-specific, so any knowledge backend can implement it.
+"""
+
+from dataclasses import dataclass, field
+from typing import Literal, Protocol
+
+Tier = Literal["unverified", "verified"]
+REFUSAL = "I cannot confirm that from the bank's documents."
+
+
+class KnowledgeUnavailable(Exception):
+    """The backend could not run. Not the same as a decline."""
+
+
+@dataclass(frozen=True)
+class Citation:
+    """The keys of a Synapse search passage (without its per-search n, score and tokens)."""
+
+    passage_id: str
+    document: str
+    heading_path: str
+    effective_date: str
+    superseded_by: str | None
+    text: str
+    tags: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Answer:
+    status: Literal["cited", "replaced"]  # "replaced": declined, answer holds REFUSAL
+    answer: str
+    citations: list[Citation] = field(default_factory=list)
+    failures: list[str] = field(default_factory=list)  # reason codes for a decline
+    trace: list[str] = field(default_factory=list)  # human-readable steps, backend's own words
+    # the model's own account of its choices; may quote the question, so it stays local
+    reasoning: list[str] = field(default_factory=list)
+
+    @property
+    def declined(self) -> bool:
+        return self.status == "replaced"
+
+
+class KnowledgeBackend(Protocol):
+    def answer(self, question: str, *, tier: Tier = "unverified") -> Answer:
+        """Raise KnowledgeUnavailable when the backend cannot run."""
+        ...

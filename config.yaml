@@ -1,0 +1,9 @@
+# Relative paths resolve from this file's folder.
+backend: okf
+bundle: bundle
+model: gpt-oss:20b
+base_url: http://localhost:11434
+num_ctx: 16384
+max_steps: 8
+# "last year" is relative to this date (YYYY-MM-DD). The documents are the 2026 edition.
+today: 2026-12-03
