@@ -1,8 +1,11 @@
+import logging
 import threading
+import time
 
 import pytest
 
 from hostkit.client import (
+    TRACEPARENT_RE,
     ContractMismatch,
     GroundClient,
     ProviderRejected,
@@ -35,9 +38,10 @@ class Clock:
 class Stub:
     """A client that plays back outcomes (a Result or an exception) and keeps what it was asked."""
 
-    def __init__(self, *outcomes, provenance="quotable", clock=None, cost=0.0, gate=None):
+    def __init__(self, *outcomes, provenance="quotable", clock=None, cost=0.0, gate=None, **caps):
         self.outcomes, self.calls = list(outcomes), []
-        self.capabilities = {"provenance": provenance}
+        supports = {"as_of": True, "include_superseded": True}
+        self.capabilities = {"provenance": provenance, "supports": supports, **caps}
         self.clock, self.cost, self.gate = clock, cost, gate
 
     def ground(self, **kw):
@@ -152,19 +156,15 @@ def test_unit_construction_registers_clients_and_fails_closed():
             super().__init__()
             self.capabilities, self.fail, self.registered = None, fail, 0
 
-        def register(self):
+        def register(self, timeout_s=None):
             self.registered += 1
             if self.fail:
                 raise self.fail
-            self.capabilities = {"provenance": "quotable"}
+            self.capabilities = {"provenance": "quotable", "supports": {}}
 
-    c = Unregistered()
-    Router([entry("a", c)]).close()
-    assert c.registered == 1
-    with pytest.raises(ContractMismatch):
-        Router(
-            [entry("a", Stub()), entry("b", Unregistered(ContractMismatch("major")), "fallback")]
-        )
+    c = Unregistered(down("connect"))
+    Router([entry("a", c)]).close()  # a provider that is down at boot does not stop the host
+    assert c.registered == 0  # registration waits for the first call
 
 
 # --- unit: policy -------------------------------------------------------------------------------
@@ -184,9 +184,29 @@ def test_unit_primary_none_is_final_and_never_falls_through():
     assert f.calls == []
 
 
-def test_unit_a_none_that_is_only_a_timeout_is_final_but_not_cacheable():
-    r = ask(Router([entry("p", Stub(res("none", "deadline"))), entry("f", Stub(), "fallback")]))
-    assert r.status == "none" and not r.cacheable
+@pytest.mark.parametrize("why", ["deadline", "step_limit"])
+def test_unit_a_transient_none_is_unavailable_and_falls_through_uncached(why):
+    f = Stub(res(ids=("z",)))
+    r = ask(Router([entry("p", Stub(res("none", why))), entry("f", f, "fallback")]))
+    assert r.status == "found" and r.provider == "f" and r.attempts == (("p", why),)
+    assert not r.cacheable
+
+
+def test_unit_only_transient_nones_make_the_outcome_unavailable_not_none():
+    r = ask(Router([entry("p", Stub(res("none", "deadline")))]))
+    assert r.status == "unavailable" and r.reason == "deadline" and not r.cacheable
+
+
+def test_unit_a_degraded_none_is_never_final():
+    r = ask(Router([entry("p", Stub(res("none", "not_in_corpus", degraded=True))),
+                    entry("f", Stub(), "fallback")]))  # fmt: skip
+    assert r.status == "found" and r.attempts == (("p", "degraded"),)
+
+
+def test_unit_an_unknown_reason_is_a_final_uncached_none():
+    f = Stub()
+    r = ask(Router([entry("p", Stub(res("none", "brand_new"))), entry("f", f, "fallback")]))
+    assert r.status == "none" and r.provider == "p" and not r.cacheable and f.calls == []
 
 
 def test_unit_unavailable_primary_falls_to_the_next_fallback_in_order():
@@ -216,12 +236,25 @@ def test_unit_all_unavailable_is_its_own_outcome_never_none():
     assert r.attempts == (("p", "timeout"), ("f", "http_429"))
 
 
-def test_unit_a_rejection_is_a_host_bug_and_is_not_masked_by_a_fallback():
-    f = Stub()
-    router = Router([entry("p", Stub(ProviderRejected(401))), entry("f", f, "fallback")])
-    with pytest.raises(ProviderRejected):
-        ask(router)
-    assert f.calls == []
+def test_unit_a_rejection_is_a_config_error_and_the_fallback_answers():
+    records = []  # not caplog: the suite runs with -p no:logging
+    handler = logging.Handler()
+    handler.emit = records.append
+    logging.getLogger("hostkit.router").addHandler(handler)
+    try:
+        f = Stub()
+        router = Router([entry("p", Stub(ProviderRejected(401))), entry("f", f, "fallback")])
+        r = ask(router)
+    finally:
+        logging.getLogger("hostkit.router").removeHandler(handler)
+    assert r.status == "found" and r.provider == "f" and r.attempts == (("p", "config_http_401"),)
+    assert any(x.levelname == "ERROR" and "401" in x.getMessage() for x in records)
+    assert not any(CANARY in x.getMessage() for x in records)
+
+
+def test_unit_a_rejection_with_no_fallback_is_unavailable_never_raised():
+    r = ask(Router([entry("p", Stub(ProviderRejected(403)))]))
+    assert r.status == "unavailable" and r.reason == "config_http_403"
 
 
 def test_unit_a_degraded_result_is_not_cacheable():
@@ -266,10 +299,10 @@ def test_edge_huge_deadline_passes_through():
 
 def test_unit_request_fields_reach_the_client():
     p = Stub(res())
-    Router([entry("p", p)]).ground("q", ["public", "public"], 500, "2025-01-01", True, ["fees"])
+    Router([entry("p", p)]).ground("q", ["public", "public"], 500, "2025-01-01", True, ["fees"], 3)
     kw = p.calls[0]
-    assert (kw["query"], kw["as_of"], kw["include_superseded"], kw["tags"]) == (
-        "q", "2025-01-01", True, ["fees"],
+    assert (kw["query"], kw["as_of"], kw["include_superseded"], kw["tags"], kw["max_items"]) == (
+        "q", "2025-01-01", True, ["fees"], 3,
     )  # fmt: skip
 
 
@@ -319,13 +352,12 @@ def test_unit_all_breakers_open_is_unavailable_without_calling_anyone():
     assert r.status == "unavailable" and r.reason == "breaker_open" and len(p.calls) == 1
 
 
-def test_unit_a_rejection_does_not_open_the_breaker():
+def test_unit_a_rejection_counts_as_a_breaker_failure():
     p = Stub(*[ProviderRejected(401)] * 5)
     router = Router([entry("p", p)], breaker_threshold=2)
-    for _ in range(5):
-        with pytest.raises(ProviderRejected):
-            ask(router)
-    assert len(p.calls) == 5
+    for _ in range(3):
+        ask(router)
+    assert len(p.calls) == 2 and ask(router).reason == "breaker_open"
 
 
 # --- unit: shadows --------------------------------------------------------------------------------
@@ -336,12 +368,12 @@ def test_unit_shadow_is_recorded_and_never_returned():
     router = Router([entry("p", p), entry("s", s, "shadow")])
     r = ask(router)
     assert router.wait_shadows(5)
-    assert r.provider == "p" and [e["id"] for e in r.result.evidence] == ["real"]
+    assert r.provider == "p" and [e["id"] for e in r.result.evidence] == ["p:real"]
     (rec,) = router.records
     assert (
         rec["provider"] == "s"
         and rec["status"] == "found"
-        and rec["ids"] == ["shadow-1", "shadow-2"]
+        and rec["ids"] == ["s:shadow-1", "s:shadow-2"]
     )
     assert rec["reason"] is None and rec["latency_ms"] >= 0
     router.close()
@@ -350,7 +382,7 @@ def test_unit_shadow_is_recorded_and_never_returned():
 def test_unit_shadow_record_has_no_query_text():
     s = Stub(
         res("none", "not_in_corpus"), down("timeout"), ProviderRejected(401), RuntimeError(CANARY)
-    )
+    )  # the rejection is now an unavailable config_http_401
     router = Router([entry("p", Stub()), entry("s", s, "shadow")])
     for _ in range(4):
         ask(router)
@@ -359,7 +391,7 @@ def test_unit_shadow_record_has_no_query_text():
     assert sorted(r["status"] for r in router.records) == [
         "error",
         "none",
-        "rejected",
+        "unavailable",
         "unavailable",
     ]
     router.close()
@@ -436,7 +468,8 @@ def http_router(two, **kw):
 @pytest.mark.parametrize(
     "mode",
     ["5xx", "429", "malformed", "empty_body", "oversize", "wrong_label", "unlabelled",
-     "sha_mismatch", "bad_status", "found_no_evidence", "slow"],
+     "sha_mismatch", "bad_status", "found_no_evidence", "reject_401", "reject_422", "reject_403",
+     "transient_none", "degraded_none", "duplicate_ids", "bad_id", "retry_after_503"],
 )  # fmt: skip
 def test_int_every_fault_falls_through_to_the_fallback(two, mode):
     p, f = two
@@ -467,8 +500,360 @@ def test_int_wrong_label_evidence_never_leaves_the_router(two):
     assert r.status == "unavailable" and r.result is None
 
 
-def test_int_registration_refuses_a_provider_on_another_contract_major(two):
-    p, _ = two
+def test_int_a_provider_on_another_contract_major_is_unavailable_for_that_provider_only(two):
+    p, f = two
     p.contract = "1.0"
-    with pytest.raises(ContractMismatch):
-        http_router(two)
+    r = ask(http_router(two))
+    assert r.status == "found" and r.provider == "second"
+    assert r.attempts == (("primary", "contract_mismatch"),)
+
+
+# --- v0.2 rules: B2 lazy registration, B4 ids, S2 bulkhead and 429, S3 refresh, S10 --------------
+
+
+class Registrable(Stub):
+    """A client that registers on demand: plays back register outcomes (caps or exception)."""
+
+    def __init__(self, *registers, **kw):
+        super().__init__(**kw)
+        self.capabilities, self.registers, self.registered = None, list(registers), 0
+
+    def register(self, timeout_s=None):
+        self.registered += 1
+        out = self.registers.pop(0) if self.registers else self.default
+        if isinstance(out, Exception):
+            raise out
+        self.capabilities = out
+        return out
+
+    default = {"provenance": "quotable", "supports": {}}
+
+
+def test_unit_a_provider_with_no_capabilities_is_unavailable_with_a_retry_timer():
+    clock = Clock()
+    p = Registrable(down("connect"), clock=clock)
+    router = Router([entry("p", p), entry("f", Stub(res(ids=("f",))), "fallback")], clock=clock,
+                    caps_retry_s=5)  # fmt: skip
+    r = ask(router)
+    assert r.provider == "f" and r.attempts == (("p", "caps_unknown"),) and p.registered == 1
+    ask(router)
+    assert p.registered == 1  # the timer holds: no register on every call
+    clock.t = 6
+    r = ask(router)
+    assert r.provider == "p" and p.registered == 2 and r.attempts == ()
+
+
+def test_unit_the_first_call_registers_and_a_contract_mismatch_is_fail_closed_for_it_alone():
+    clock = Clock()
+    bad = Registrable(ContractMismatch("major"), clock=clock)
+    router = Router([entry("p", bad), entry("f", Stub(), "fallback")], clock=clock)
+    r = ask(router)
+    assert r.provider == "f" and r.attempts == (("p", "contract_mismatch"),) and bad.calls == []
+
+
+def test_unit_a_late_ungrounded_provider_is_refused_when_it_registers():
+    p = Registrable({"provenance": "ungrounded", "supports": {}})
+    r = ask(Router([entry("p", p), entry("f", Stub(), "fallback")]))
+    assert r.attempts == (("p", "provenance"),) and p.calls == []
+
+
+def test_unit_register_gets_no_more_than_the_time_left():
+    seen = []
+
+    class Spy(Registrable):
+        def register(self, timeout_s=None):
+            seen.append(timeout_s)
+            return super().register(timeout_s)
+
+    ask(Router([entry("p", Spy())]), deadline_ms=700)
+    assert seen == [0.7]
+
+
+def test_unit_provider_names_are_the_id_namespace_and_must_fit_it():
+    for bad in ("Upper", "1a", "has space", "a:b", "x" * 33, ""):
+        with pytest.raises(ValueError):
+            Router([entry(bad, Stub())])
+    Router([entry("a" + "x" * 31, Stub())]).close()
+
+
+def test_unit_evidence_ids_take_the_host_config_name_not_the_self_declared_one():
+    ev = ({"id": "evil:doc@2026-01-01", "text": "t", "labels": ["public"]},)
+    p = Stub(Result("found", None, ev, "v1", {"name": "evil", "version": "1"}))
+    r = ask(Router([entry("cards", p)]))
+    assert [e["id"] for e in r.result.evidence] == ["cards:doc@2026-01-01"]
+
+
+def test_unit_duplicate_ids_after_namespacing_reject_the_reply_and_count_as_a_failure():
+    ev = tuple({"id": i, "text": "t", "labels": ["public"]} for i in ("a:doc", "b:doc"))
+    dup = Result("found", None, ev, "v1", {"name": "p", "version": "1"})
+    p, f = Stub(dup, dup), Stub(res(ids=("z",)))
+    router = Router([entry("p", p), entry("f", f, "fallback")], breaker_threshold=2)
+    r = ask(router)
+    assert r.provider == "f" and r.attempts == (("p", "duplicate_id"),)
+    ask(router)
+    assert ask(router).attempts == (("p", "breaker_open"),)
+
+
+@pytest.mark.parametrize(
+    "field, kw",
+    [("as_of", {"as_of": "2025-01-01"}), ("include_superseded", {"include_superseded": True})],
+)
+def test_unit_a_narrowing_field_is_never_sent_to_a_provider_that_does_not_support_it(field, kw):
+    p = Stub(supports={})
+    f = Stub(res(ids=("z",)))
+    r = ask(Router([entry("p", p), entry("f", f, "fallback")]), **kw)
+    assert r.provider == "f" and r.attempts == (("p", f"unsupported_{field}"),) and p.calls == []
+
+
+def test_unit_nobody_supports_as_of_is_unavailable_never_a_current_answer():
+    p = Stub()
+    p.capabilities["supports"] = {}
+    r = ask(Router([entry("p", p)]), as_of="2024-01-01")
+    assert r.status == "unavailable" and r.reason == "unsupported_as_of" and p.calls == []
+
+
+def test_unit_a_429_does_not_open_the_breaker_and_retry_after_is_honoured():
+    clock = Clock()
+    busy = ProviderUnavailable("http_429", 10)
+    p = Stub(busy, res(), res(), clock=clock)
+    router = Router([entry("p", p), entry("f", Stub(), "fallback")], breaker_threshold=1,
+                    clock=clock)  # fmt: skip
+    assert ask(router).attempts == (("p", "http_429"),)
+    assert ask(router).attempts == (("p", "retry_after"),) and len(p.calls) == 1
+    clock.t = 11
+    r = ask(router)  # the breaker never opened: a 429 is not a failure
+    assert r.provider == "p" and len(p.calls) == 2
+
+
+def test_unit_five_hundred_and_three_with_retry_after_is_a_failure_and_is_honoured():
+    clock = Clock()
+    p = Stub(ProviderUnavailable("http_503", 5), res(), clock=clock)
+    router = Router([entry("p", p), entry("f", Stub(), "fallback")], breaker_threshold=1,
+                    breaker_cooldown_s=1, clock=clock)  # fmt: skip
+    ask(router)
+    clock.t = 2  # breaker cooled but Retry-After (5 s) has not passed
+    assert ask(router).attempts == (("p", "retry_after"),)
+    clock.t = 6
+    assert ask(router).provider == "p"
+
+
+def test_unit_a_429_on_the_half_open_probe_gives_the_probe_back():
+    clock = Clock()
+    p = Stub(down(), ProviderUnavailable("http_429"), res(), clock=clock)
+    router = Router([entry("p", p)], breaker_threshold=1, breaker_cooldown_s=10, clock=clock)
+    ask(router)  # opens
+    clock.t = 11
+    assert ask(router).reason == "http_429"  # the probe was busy, not broken
+    assert ask(router).status == "found"  # another probe is allowed at once
+
+
+def test_unit_bulkhead_caps_in_flight_calls_at_max_concurrency():
+    gate = threading.Event()
+    p = Stub(gate=gate, limits={"max_concurrency": 1})
+    router = Router([entry("p", p), entry("f", Stub(res(ids=("f",))), "fallback")])
+    first = []
+    t = threading.Thread(target=lambda: first.append(ask(router)))
+    t.start()
+    while not p.calls:
+        time.sleep(0.005)
+    second = ask(router)  # p is full: the fallback takes it, p is not called again
+    assert second.provider == "f" and second.attempts == (("p", "bulkhead_full"),)
+    gate.set()
+    t.join(5)
+    assert first[0].provider == "p" and len(p.calls) == 1
+    assert ask(router).provider == "p"  # the slot came back
+
+
+def test_unit_bulkhead_slot_is_released_when_the_call_fails():
+    p = Stub(RuntimeError("bug"), down(), res(), limits={"max_concurrency": 1})
+    router = Router([entry("p", p)], breaker_threshold=10)
+    with pytest.raises(RuntimeError):
+        ask(router)
+    ask(router)
+    assert ask(router).status == "found"
+
+
+def test_unit_bulkhead_does_not_limit_when_none_is_declared():
+    assert ask(Router([entry("p", Stub())])).status == "found"
+
+
+def test_unit_capabilities_are_refreshed_on_a_timer_and_kept_when_the_refresh_fails():
+    clock = Clock()
+    p = Registrable(clock=clock)
+    router = Router([entry("p", p)], clock=clock, caps_refresh_s=100, caps_retry_s=5)
+    ask(router)
+    assert p.registered == 1
+    clock.t = 50
+    ask(router)
+    assert p.registered == 1
+    clock.t = 101
+    p.registers = [down("timeout")]
+    assert ask(router).status == "found" and p.registered == 2  # old capabilities still serve
+    clock.t = 103
+    ask(router)
+    assert p.registered == 2  # retry timer
+    clock.t = 107
+    ask(router)
+    assert p.registered == 3
+
+
+def test_unit_a_refresh_that_finds_a_new_contract_major_closes_the_provider():
+    clock = Clock()
+    p = Registrable(clock=clock)
+    router = Router([entry("p", p)], clock=clock, caps_refresh_s=100)
+    ask(router)
+    clock.t = 101
+    p.registers = [ContractMismatch("major")]
+    r = ask(router)
+    assert r.status == "unavailable" and r.reason == "contract_mismatch" and len(p.calls) == 1
+
+
+def test_unit_a_new_index_version_in_a_reply_refreshes_capabilities_before_the_next_call():
+    p = Registrable(index_version="v1")
+    p.default = {"provenance": "quotable", "supports": {}, "index_version": "v1"}
+    router = Router([entry("p", p)])
+    ask(router)  # registers; reply carries index_version "v1": no refresh
+    ask(router)
+    assert p.registered == 1
+    p.outcomes = [Result("found", None, res().evidence, "v2", {"name": "p", "version": "1"})]
+    ask(router)
+    assert p.registered == 1
+    ask(router)
+    assert p.registered == 2  # the reply's v2 differed from the capabilities' v1
+
+
+def test_unit_a_refresh_can_remove_support_for_a_field():
+    clock = Clock()
+    p = Registrable(clock=clock)
+    p.default = {"provenance": "quotable", "supports": {"as_of": True}}
+    router = Router([entry("p", p)], clock=clock, caps_refresh_s=100)
+    assert ask(router, as_of="2025-01-01").status == "found"
+    p.default = {"provenance": "quotable", "supports": {}}
+    clock.t = 101
+    assert ask(router, as_of="2025-01-01").reason == "unsupported_as_of"
+
+
+def test_unit_one_traceparent_covers_every_attempt_and_every_shadow():
+    p, f, s = Stub(down()), Stub(), Stub()
+    router = Router([entry("p", p), entry("f", f, "fallback"), entry("s", s, "shadow")])
+    ask(router)
+    router.wait_shadows(5)
+    tps = {x.calls[0]["traceparent"] for x in (p, f, s)}
+    assert len(tps) == 1 and TRACEPARENT_RE.fullmatch(tps.pop())
+    ask(router, traceparent="00-" + "a" * 32 + "-" + "b" * 16 + "-01", tracestate="k=v")
+    assert p.calls[1]["traceparent"].startswith("00-" + "a" * 32)
+    assert p.calls[1]["tracestate"] == "k=v"
+    router.close()
+
+
+def test_unit_breaker_release_gives_back_the_probe_only():
+    clock = Clock()
+    b = Breaker(1, 10, clock)
+    b.failure()
+    clock.t = 11
+    assert b.allow() and not b.allow()
+    b.release()
+    assert b.allow() and b.state == "half_open"
+
+
+# --- integration over HTTP: the v0.2 host rules against the fault fake ---------------------------
+
+
+def test_int_a_provider_that_is_down_at_boot_comes_up_later_without_a_restart(two):
+    p, f = two
+    p.caps_down = True
+    clock = Clock()
+    router = http_router(two, clock=clock, caps_retry_s=5)
+    r = ask(router)
+    assert r.provider == "second" and r.attempts == (("primary", "caps_unknown"),)
+    p.caps_down = False
+    assert ask(router).provider == "second"  # the timer has not run out
+    clock.t = 6
+    assert ask(router).provider == "primary" and p.caps_calls == 2
+
+
+def test_int_a_config_error_falls_through_and_never_escapes(two):
+    p, f = two
+    p.mode = "reject_403"
+    r = ask(http_router(two))
+    assert r.provider == "second" and r.attempts == (("primary", "config_http_403"),)
+
+
+def test_int_evidence_ids_carry_the_host_config_name(two):
+    p, _ = two
+    p.mode = "foreign_prefix"
+    r = ask(http_router(two))
+    assert [e["id"] for e in r.result.evidence] == ["primary:fake-fees@2026-01-01"]
+
+
+def test_int_a_busy_provider_is_skipped_for_retry_after_and_its_breaker_stays_closed(two):
+    p, f = two
+    clock = Clock()
+    p.mode = "429"
+    router = http_router(two, clock=clock, breaker_threshold=1)
+    assert ask(router).attempts == (("primary", "http_429"),)
+    assert ask(router).attempts == (("primary", "retry_after"),) and p.calls == 1
+    clock.t, p.mode = 2, "found"  # Retry-After was 1 s
+    assert ask(router).provider == "primary"
+
+
+def test_int_a_new_index_version_makes_the_router_read_capabilities_again(two):
+    p, _ = two
+    router = http_router(two)
+    ask(router)
+    assert p.caps_calls == 1
+    p.mode = "new_index_version"
+    ask(router)
+    assert p.caps_calls == 1
+    p.mode = "found"
+    ask(router)
+    assert p.caps_calls == 2
+
+
+def test_int_unsupported_as_of_goes_to_a_provider_that_supports_it(two):
+    p, f = two
+    p.supports = {}
+    r = ask(http_router(two), as_of="2025-01-01")
+    assert r.provider == "second" and r.attempts == (("primary", "unsupported_as_of"),)
+    assert p.calls == 0
+
+
+def test_int_include_superseded_is_not_sent_to_a_provider_that_does_not_declare_it(two):
+    r = ask(http_router(two), include_superseded=True)  # the fake declares it false
+    assert r.status == "unavailable" and r.reason == "unsupported_include_superseded"
+
+
+def test_int_one_trace_id_follows_the_call_through_a_fallback(two):
+    p, f = two
+    p.mode = "5xx"
+    ask(http_router(two))
+    assert p.headers[0]["traceparent"] == f.headers[0]["traceparent"]
+
+
+def test_int_max_items_is_clamped_to_the_provider_limit_through_the_router(two):
+    p, _ = two
+    ask(http_router(two), max_items=50)
+    assert p.requests[0]["max_items"] == 5
+
+
+def test_int_bulkhead_holds_the_provider_to_its_max_concurrency(two):
+    p, f = two
+    p.mode, p.delay, p.limits = "slow", 0.4, {"max_concurrency": 1}
+    router = http_router(two)
+    out = []
+    threads = [threading.Thread(target=lambda: out.append(ask(router, deadline_ms=3000)))
+               for _ in range(3)]  # fmt: skip
+    for t in threads:
+        t.start()
+        time.sleep(0.1)
+    for t in threads:
+        t.join(10)
+    assert p.peak == 1 and sorted(r.provider for r in out) == ["primary", "second", "second"]
+    assert all(r.status == "found" for r in out)
+
+
+def test_int_a_slow_primary_that_eats_the_whole_deadline_leaves_nothing_for_the_fallback(two):
+    p, f = two
+    p.mode, p.delay = "slow", 3.0
+    r = ask(http_router(two), deadline_ms=300)
+    assert r.status == "unavailable" and f.calls == 0

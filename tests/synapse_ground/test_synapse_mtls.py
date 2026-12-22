@@ -103,8 +103,11 @@ def test_a_synapse_client_cert_from_another_ca_is_refused_at_the_handshake(rig, 
     start(rig, folder(rig.tmp, "stranger", pki.other_client, pki.ca))
     got = rig.ask(PUBLIC_Q)
     assert got == UNAVAILABLE and rig.requests == []  # the handshake failed: no route was reached
-    assert "capabilities unavailable code=transport" in rig.synapse_logs()  # not a TLS code either
-    assert TOKEN not in rig.synapse_logs() + capsys.readouterr().err
+    # TLS 1.3: the client finishes its handshake before the server drops the unknown cert, so
+    # Synapse sees the failure at capabilities (code=transport) or at the first search (SSLError)
+    logs = rig.synapse_logs()
+    assert "capabilities unavailable code=transport" in logs or "search failed: SSLError" in logs
+    assert TOKEN not in logs + capsys.readouterr().err
 
 
 def test_a_server_cert_from_an_untrusted_ca_is_unavailable(rig, capsys):

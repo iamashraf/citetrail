@@ -8,12 +8,13 @@ import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-from opentelemetry import trace
+from opentelemetry import context, trace
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.trace import Span, StatusCode
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
 ALLOWED = frozenset(
     {
@@ -63,3 +64,17 @@ def span(name: str) -> Iterator[Span]:
         except Exception:
             current.set_status(StatusCode.ERROR)
             raise
+
+
+@contextmanager
+def continued(traceparent: str | None, tracestate: str | None = None) -> Iterator[str | None]:
+    """Run inside the caller's W3C trace. Yields its trace id, or None when the header is absent
+    or malformed (then spans start a trace of their own)."""
+    carrier = {"traceparent": traceparent or "", "tracestate": tracestate or ""}
+    ctx = TraceContextTextMapPropagator().extract(carrier)
+    sc = trace.get_current_span(ctx).get_span_context()
+    token = context.attach(ctx)
+    try:
+        yield format(sc.trace_id, "032x") if sc.is_valid else None
+    finally:
+        context.detach(token)

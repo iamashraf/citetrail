@@ -1,20 +1,31 @@
 """Routing over grounding providers: primary, fallbacks and shadows.
 
-Policy: a primary's "none" is FINAL. Only ProviderUnavailable moves on to the next fallback.
+Policy: a primary's "none" is FINAL, unless it is transient or degraded. Only an unavailable
+provider (or such a none) moves on to the next fallback.
 When every provider in scope is unavailable the outcome is "unavailable", never "none".
 Shadow providers run off the hot path and are only recorded, never returned.
 """
 
+import logging
 import math
+import re
 import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, wait
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
-from hostkit.client import ProviderRejected, ProviderUnavailable, Result
+from hostkit.client import (
+    ContractMismatch,
+    ProviderRejected,
+    ProviderUnavailable,
+    Result,
+    new_traceparent,
+)
 
+log = logging.getLogger(__name__)
 ROLES = ("primary", "fallback", "shadow")
+NAME_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")  # the evidence id namespace
 
 
 class Breaker:
@@ -41,6 +52,11 @@ class Breaker:
     def success(self) -> None:
         with self._lock:
             self.state, self.failures, self.probing = "closed", 0, False
+
+    def release(self) -> None:
+        """A call that says nothing about health (a 429) gives back the half-open probe."""
+        with self._lock:
+            self.probing = False
 
     def failure(self) -> None:
         with self._lock:
@@ -70,6 +86,8 @@ class Router:
         breaker_cooldown_s: float = 30.0,
         clock=time.monotonic,
         history: int = 1000,
+        caps_retry_s: float = 5.0,
+        caps_refresh_s: float = 300.0,
     ):
         """providers: dicts with name, client, role and scope (a set of tags, empty = all)."""
         names = [p["name"] for p in providers]
@@ -78,16 +96,19 @@ class Router:
         roles = [p["role"] for p in providers]
         if any(r not in ROLES for r in roles) or "primary" not in roles:
             raise ValueError("roles are primary, fallback or shadow, and one primary is needed")
-        self.clock = clock
+        if not all(NAME_RE.fullmatch(n) for n in names):
+            raise ValueError("provider names are [a-z][a-z0-9_-]{0,31}: they prefix evidence ids")
+        self.clock, self.caps_retry_s, self.caps_refresh_s = clock, caps_retry_s, caps_refresh_s
         self.providers = [
             {**p, "scope": frozenset(p.get("scope", ())), "breaker": Breaker(
-                breaker_threshold, breaker_cooldown_s, clock)}
+                breaker_threshold, breaker_cooldown_s, clock),
+             "caps_at": clock(), "retry_at": 0.0, "why": "caps_unknown", "refresh": False,
+             "not_before": 0.0, "inflight": 0, "lock": threading.Lock()}
             for p in providers
         ]  # fmt: skip
-        for p in self.providers:
-            if p["client"].capabilities is None:
-                p["client"].register()  # ContractMismatch or ProviderUnavailable: not registered
-            if p["role"] != "shadow" and p["client"].capabilities["provenance"] != "quotable":
+        for p in self.providers:  # registration is lazy: a provider that is down now is not fatal
+            caps = p["client"].capabilities
+            if caps is not None and p["role"] != "shadow" and caps["provenance"] != "quotable":
                 raise ValueError("an ungrounded provider may only be a shadow")
         self.records: deque[dict] = deque(maxlen=history)  # shadow results, no query text
         self.shadow_dropped = 0
@@ -99,39 +120,96 @@ class Router:
     def _in_scope(self, p: dict, tags: list[str] | None) -> bool:
         return not p["scope"] or bool(p["scope"] & set(tags or ()))
 
-    def _call(self, p: dict, args: dict, deadline_ms: int) -> Result:
-        """One call under the provider's breaker. Rejected passes through: the provider is up."""
+    def _unready(self, p: dict, args: dict, left_ms: int) -> str | None:
+        """Why this provider cannot take the call now: capabilities, contract, narrowing fields."""
+        c, now = p["client"], self.clock()
+        stale = now - p["caps_at"] >= self.caps_refresh_s
+        if (c.capabilities is None or p["refresh"] or stale) and now >= p["retry_at"]:
+            try:
+                c.register(timeout_s=left_ms / 1000)
+                p.update(caps_at=now, refresh=False, why="caps_unknown")
+            except ContractMismatch:  # fail closed for this provider only
+                c.capabilities, p["why"] = None, "contract_mismatch"
+                p["retry_at"] = now + self.caps_retry_s
+                log.error("provider %s: contract mismatch", p["name"])
+            except ProviderUnavailable:  # keep the capabilities we have, try again later
+                p["retry_at"] = now + self.caps_retry_s
+        caps = c.capabilities
+        if caps is None:
+            return p["why"]
+        if p["role"] != "shadow" and caps.get("provenance") != "quotable":
+            return "provenance"
+        supports = caps.get("supports") or {}
+        for field in ("as_of", "include_superseded"):  # never send a narrowing field unsupported
+            if args.get(field) not in (None, False) and supports.get(field) is not True:
+                return f"unsupported_{field}"
+        return None
+
+    def _call(self, p: dict, args: dict, left_ms: int) -> Result:
+        """One call under the provider's breaker and bulkhead. Never raises ProviderRejected: a
+        4xx is a config error here, an unavailable attempt that counts against the breaker."""
+        why = self._unready(p, args, left_ms)
+        if why is None and self.clock() < p["not_before"]:
+            why = "retry_after"
+        if why is None:
+            limit = ((p["client"].capabilities or {}).get("limits") or {}).get("max_concurrency")
+            with p["lock"]:
+                if type(limit) is int and limit > 0 and p["inflight"] >= limit:
+                    why = "bulkhead_full"
+                else:
+                    p["inflight"] += 1
+        if why is not None:
+            raise ProviderUnavailable(why)
         try:
-            result = p["client"].ground(deadline_ms=deadline_ms, **args)
-        except ProviderUnavailable:
-            p["breaker"].failure()
-            raise
-        except ProviderRejected:
+            if not p["breaker"].allow():
+                raise ProviderUnavailable("breaker_open")
+            try:
+                result = p["client"].ground(deadline_ms=left_ms, **args)
+                result = self._namespaced(p["name"], result)
+            except ProviderUnavailable as err:
+                if err.retry_after_s:
+                    p["not_before"] = self.clock() + err.retry_after_s
+                if err.reason == "http_429":  # a busy provider is not a broken one
+                    p["breaker"].release()
+                else:
+                    p["breaker"].failure()
+                raise
+            except ProviderRejected as err:
+                p["breaker"].failure()
+                log.error("provider %s: config error, HTTP %s", p["name"], err.status)
+                raise ProviderUnavailable(f"config_http_{err.status}") from None
+            except Exception:
+                p["breaker"].failure()
+                raise
             p["breaker"].success()
-            raise
-        except Exception:
-            p["breaker"].failure()
-            raise
-        p["breaker"].success()
+        finally:
+            with p["lock"]:
+                p["inflight"] -= 1
+        known = (p["client"].capabilities or {}).get("index_version")
+        if known and result.index_version != known:
+            p["refresh"] = True  # the corpus moved: re-read capabilities before the next call
         return result
+
+    @staticmethod
+    def _namespaced(name: str, result: Result) -> Result:
+        """The host-config name is the id namespace, whatever the provider calls itself."""
+        evidence = tuple(
+            {**e, "id": f"{name}:{e['id'].split(':', 1)[-1]}"} for e in result.evidence
+        )
+        if len({e["id"] for e in evidence}) != len(evidence):
+            raise ProviderUnavailable("duplicate_id")
+        return replace(result, evidence=evidence)
 
     def _shadow(self, p: dict, args: dict, deadline_ms: int) -> None:
         start = self.clock()
         record = {"provider": p["name"], "status": "error", "reason": None, "ids": []}
         try:
-            if not p["breaker"].allow():
-                record.update(status="unavailable", reason="breaker_open")
-            else:
-                result = self._call(p, args, deadline_ms)
-                record.update(
-                    status=result.status,
-                    reason=result.reason,
-                    ids=[e["id"] for e in result.evidence],
-                )
+            result = self._call(p, args, deadline_ms)
+            record.update(
+                status=result.status, reason=result.reason, ids=[e["id"] for e in result.evidence]
+            )
         except ProviderUnavailable as err:
             record.update(status="unavailable", reason=err.reason)
-        except ProviderRejected:
-            record.update(status="rejected", reason="rejected")
         except Exception:  # a shadow never raises into the host
             record.update(status="error", reason="exception")
         finally:
@@ -169,10 +247,15 @@ class Router:
         as_of=None,
         include_superseded: bool = False,
         tags: list[str] | None = None,
+        max_items: int | None = None,
+        traceparent: str | None = None,
+        tracestate: str | None = None,
     ) -> Reply:
         start = self.clock()
         args = {"query": query, "labels": labels, "as_of": as_of,
-                "include_superseded": include_superseded, "tags": tags}  # fmt: skip
+                "include_superseded": include_superseded, "tags": tags, "max_items": max_items,
+                "traceparent": traceparent or new_traceparent(),
+                "tracestate": tracestate}  # fmt: skip
         scoped = [p for p in self.providers if self._in_scope(p, tags)]
         for p in scoped:
             if p["role"] == "shadow":
@@ -184,13 +267,13 @@ class Router:
             if left < 1:
                 attempts.append((p["name"], "deadline"))
                 break
-            if not p["breaker"].allow():
-                attempts.append((p["name"], "breaker_open"))
-                continue
             try:
                 result = self._call(p, args, left)
             except ProviderUnavailable as err:
                 attempts.append((p["name"], err.reason))
+                continue
+            if result.transient:  # a timeout or a degraded none says nothing: try the next one
+                attempts.append((p["name"], "degraded" if result.degraded else result.reason))
                 continue
             return Reply(
                 result.status, result, p["name"], result.cacheable and p["role"] == "primary",

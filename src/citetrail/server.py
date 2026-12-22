@@ -13,6 +13,7 @@ import unicodedata
 from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from citetrail import telemetry
 from citetrail.bundle import concept_labels
 from citetrail.contract import KnowledgeBackend
 from citetrail.ground import MAX_ITEMS, PROVIDER, ground, normalise
@@ -23,6 +24,9 @@ MAX_QUERY_CHARS = 500
 MAX_BODY_BYTES = 16 * 1024
 MAX_DEADLINE_MS = 600_000  # a larger deadline (batch) is cut to this
 MAX_LABELS, MAX_LABEL_CHARS = 32, 64
+RETRY_MS = 1000
+RETRY = {"Retry-After": str(RETRY_MS // 1000)}  # on every 429 and 503
+UNAVAILABLE = {"error": "unavailable", "retry_after_ms": RETRY_MS}
 READY_TTL_S = 5.0  # how long a model reachability answer is reused
 FIELDS = {
     "query", "labels", "deadline_ms", "as_of", "include_superseded", "max_items", "want_draft",
@@ -40,6 +44,10 @@ class Invalid(Exception):
     """The request breaks the contract. The argument is a fixed field name, never user text."""
 
 
+class Unsupported(Invalid):
+    """A field that would narrow the result and that this provider does not support (422)."""
+
+
 def _flag(body: dict, key: str) -> None:
     if not isinstance(body.get(key, False), bool):
         raise Invalid(key)
@@ -49,8 +57,6 @@ def validate(body: object) -> dict:
     """The request as the contract allows it, or Invalid. Labels come back deduplicated."""
     if not isinstance(body, dict):
         raise Invalid("body")
-    if body.keys() - FIELDS:
-        raise Invalid("unknown_field")
     query = body.get("query")
     if not isinstance(query, str) or len(query) > MAX_QUERY_CHARS:
         raise Invalid("query")
@@ -82,12 +88,15 @@ def validate(body: object) -> dict:
     _flag(body, "include_superseded")
     _flag(body, "want_draft")
     items = body.get("max_items", 1)
-    if type(items) is not int or not 1 <= items <= MAX_ITEMS:
+    if type(items) is not int or items < 1:  # a larger one is clamped in ground, not rejected
         raise Invalid("max_items")
-    if body.get("tags", []) != []:  # no tags are declared
+    tags = body.get("tags", [])
+    if not isinstance(tags, list):
         raise Invalid("tags")
+    if tags:  # no tags are declared: ignoring them would widen the result
+        raise Unsupported("tags")
     return {
-        **body,
+        **{k: v for k, v in body.items() if k in FIELDS},  # unknown fields are ignored
         "labels": sorted(set(labels)),
         "deadline_ms": min(deadline, MAX_DEADLINE_MS),
     }
@@ -115,7 +124,7 @@ def san_allowed(cert: dict, allowed) -> bool:
 def capabilities(backend: KnowledgeBackend, max_concurrency: int) -> dict:
     concepts = backend.bundle.concepts.values()
     return {
-        "contract": "0.1",
+        "contract": "0.2",
         "provider": PROVIDER,
         "index_version": backend.bundle.index_version,
         "provenance": "quotable",
@@ -129,7 +138,7 @@ def capabilities(backend: KnowledgeBackend, max_concurrency: int) -> dict:
             "max_body_bytes": MAX_BODY_BYTES,
             "max_concurrency": max_concurrency,
         },
-        "supports": {"draft": False, "as_of": True},
+        "supports": {"draft": False, "as_of": True, "include_superseded": True, "tags": False},
         "p95_ms": None,  # not measured yet
     }
 
@@ -211,14 +220,18 @@ class Handler(BaseHTTPRequestHandler):
         try:
             request = validate(self._read_json())
         except Invalid as err:
+            if isinstance(err, Unsupported):
+                return self._send(422, {"error": "unsupported_field", "field": str(err)})
             status = {"content_type": 415, "too_large": 413}.get(str(err), 422)
             return self._send(status, {"error": "invalid", "field": str(err)})
         if not self.server.slots.acquire(blocking=False):
-            return self._send(429, {"error": "busy"}, {"Retry-After": "1"})
+            return self._send(429, {"error": "busy", "retry_after_ms": RETRY_MS}, RETRY)
         try:
+            # deadline_ms is the time left when the host sent it: the body read counts against it
+            request["deadline_ms"] -= round((time.monotonic() - self.received) * 1000)
             return self._send(200, ground(self.server.backend, request))
         except Exception:  # model down, bad reply, any bug: one fixed body
-            return self._send(503, {"error": "unavailable"})
+            return self._send(503, UNAVAILABLE, RETRY)
         finally:
             self.server.slots.release()
 
@@ -241,13 +254,23 @@ class Handler(BaseHTTPRequestHandler):
             case _:
                 if ready(self.server):
                     return self._send(200, {"status": "ready"})
-                return self._send(503, {"error": "unavailable"})
+                return self._send(503, UNAVAILABLE, RETRY)
 
     def _handle(self) -> None:
-        start = time.monotonic()
-        status = self._route()
+        self.received = start = time.monotonic()
+        # continue the host's trace and log its id (never the question)
+        with telemetry.continued(
+            self.headers.get("traceparent"), self.headers.get("tracestate")
+        ) as trace_id:
+            try:
+                status = self._route()
+            except Exception:  # a bug must not drop the connection without a body
+                status = self._send(500, {"error": "internal"})
         ms = round((time.monotonic() - start) * 1000)
-        print(f"{self.command} {self.path.split('?')[0][:200]} {status} {ms}ms", file=sys.stderr)
+        tail = f" trace={trace_id}" if trace_id else ""
+        print(
+            f"{self.command} {self.path.split('?')[0][:200]} {status} {ms}ms{tail}", file=sys.stderr
+        )
 
     do_GET = do_POST = do_HEAD = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _handle
 

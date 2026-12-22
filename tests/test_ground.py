@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -7,7 +8,14 @@ import pytest
 from citetrail.backend import OKFBackend
 from citetrail.bundle import Bundle, build
 from citetrail.contract import KnowledgeUnavailable
-from citetrail.ground import REASONS, ground, normalise
+from citetrail.ground import (
+    FINAL_REASONS,
+    REASONS,
+    TRANSIENT_REASONS,
+    evidence_id,
+    ground,
+    normalise,
+)
 from conftest import Scripted, opened, said
 
 CARDS, OLD, OLDER = "/docs/fees-cards.md", "/docs/fees-cards-2025.md", "/docs/fees-cards-2024.md"
@@ -31,8 +39,17 @@ def test_unit_normalise_is_nfkc_and_collapses_whitespace():
 
 
 def test_unit_every_failure_code_has_a_contract_reason():
-    allowed = {"not_in_corpus", "below_gate", "deadline", "step_limit", "input_too_long"}
+    allowed = FINAL_REASONS | TRANSIENT_REASONS
     assert set(REASONS.values()) <= allowed
+    assert not FINAL_REASONS & TRANSIENT_REASONS  # a reason has exactly one class
+    assert {"deadline", "step_limit"} == TRANSIENT_REASONS
+    assert {
+        "not_in_corpus",
+        "below_gate",
+        "refused",
+        "unanchored",
+        "input_too_long",
+    } == FINAL_REASONS
     assert REASONS["model_declined"] == "not_in_corpus"
     assert REASONS["uncited"] == REASONS["figures"] == REASONS["currency"] == "below_gate"
 
@@ -41,7 +58,7 @@ def test_unit_found_evidence_shape(backend_for):
     r, _ = call(backend_for, opened(CARDS), said("The late fee is £12.", CARDS))
     (e,) = r["evidence"]
     assert r["status"] == "found" and "reason" not in r
-    assert e["id"] == "citetrail:fees-cards@2026-01-01" and e["document_id"] == "fees-cards"
+    assert e["id"] == "citetrail:docs/fees-cards@2026-01-01" and e["document_id"] == "fees-cards"
     assert e["title"] == "fees-cards" and e["labels"] == ["public"]
     assert e["text"].startswith("# Card fees The late payment fee is £12.")
     assert e["sha256"] == hashlib.sha256(e["text"].encode()).hexdigest()
@@ -350,3 +367,149 @@ def test_int_agent_scoped_doc_needs_the_agent_label(backend_for):
     assert r["status"] == "none"
     r, _ = ask(["public", "agent:x"])
     assert r["status"] == "found" and r["evidence"][0]["labels"] == ["agent:x", "public"]
+
+
+# --- contract v0.2: provider rules ----------------------------------------------------------
+
+ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}:[A-Za-z0-9._:@#/-]{1,200}$")
+
+
+def test_unit_b4_id_is_the_full_relative_path_date_and_optional_span():
+    assert evidence_id("cards/fees.md", "2026-01-01") == "citetrail:cards/fees@2026-01-01"
+    assert evidence_id("/docs/fees.md", "2026-01-01") == "citetrail:docs/fees@2026-01-01"
+    assert evidence_id("a/b.md", "2026-01-01", span=3) == "citetrail:a/b@2026-01-01#s3"
+    assert evidence_id("a/b.md", "2026-01-01", span=0).endswith("#s0")
+    assert evidence_id("a/b.md", "") == "citetrail:a/b"  # no date, no dangling "@"
+    assert evidence_id("a/b.md", "last spring") == "citetrail:a/b"  # not a date
+    assert evidence_id("a/b.md", "2026-01-01") == evidence_id("a/b.md", "2026-01-01")  # stable
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["a b.md", "a@b.md", "a#b.md", "naïve.md", "a\nb.md", "x/" * 120 + "f.md", "a%20b.md"],
+)
+def test_edge_b4_ids_stay_inside_the_contract_pattern(path):
+    got = evidence_id(path, "2026-01-01", span=12)
+    assert ID_RE.fullmatch(got), got
+
+
+def test_edge_b4_paths_that_clean_alike_still_get_different_ids():
+    ids = {evidence_id(p, "2026-01-01") for p in ("a b.md", "a_b.md", "a@b.md", "a#b.md", "a%b.md")}
+    assert len(ids) == 5
+    long = "d/" * 90
+    assert evidence_id(long + "one.md") != evidence_id(long + "two.md")
+
+
+def test_int_b4_same_stem_same_date_in_two_directories_gives_two_ids(tmp_path):
+    root = tmp_path / "bundle"
+    for folder in ("cards", "loans"):
+        (root / folder).mkdir(parents=True)
+        (root / folder / "fees.md").write_text(
+            f"---\ntype: Policy\ntitle: {folder}\nx-synapse-audience: public\n"
+            f'x-synapse-effective_date: "2026-01-01"\n---\n# {folder}\n\nThe {folder} fee is £12.\n'
+        )
+        (root / folder / "index.md").write_text(f"# {folder}\n\n* [fees](/{folder}/fees.md) - d\n")
+    (root / "index.md").write_text(
+        '---\nokf_version: "0.3"\ntitle: t\n---\n# S\n* [Cards](/cards/index.md) - d\n'
+        "* [Loans](/loans/index.md) - d\n"
+    )
+    llm = Scripted(
+        opened("/cards/fees.md"), opened("/loans/fees.md"),
+        said("£12 and £12", "/cards/fees.md", "/loans/fees.md"),
+    )  # fmt: skip
+    r = ground(OKFBackend(Bundle(root), llm), {**REQ, "max_items": 5})
+    ids = [e["id"] for e in r["evidence"]]
+    assert ids == ["citetrail:cards/fees@2026-01-01", "citetrail:loans/fees@2026-01-01"]
+    assert len(set(ids)) == 2 and all(ID_RE.fullmatch(i) for i in ids)
+    assert [e["document_id"] for e in r["evidence"]] == ["fees", "fees"]  # the stem, as before
+
+
+def test_unit_b4_ids_in_one_response_are_unique_even_if_a_backend_repeats_a_citation():
+    from citetrail.contract import Answer, Citation
+
+    cite = Citation(
+        "p", "fees", "T", "2026-01-01", None, "text £1", labels=("public",), path="a/fees.md"
+    )
+
+    class Repeating:
+        bundle = type("B", (), {"index_version": "v"})()
+
+        def answer(self, *args, **kw):
+            return Answer("cited", "x", [cite, cite])
+
+    r = ground(Repeating(), {**REQ, "max_items": 5})
+    assert [e["id"] for e in r["evidence"]] == ["citetrail:a/fees@2026-01-01"]
+
+
+def test_unit_b4_a_citation_without_a_path_falls_back_to_its_document():
+    from citetrail.contract import Answer, Citation
+
+    cite = Citation("p", "fees", "T", "2026-01-01", None, "text £1", labels=("public",))
+
+    class Plain:
+        bundle = type("B", (), {"index_version": "v"})()
+
+        def answer(self, *args, **kw):
+            return Answer("cited", "x", [cite])
+
+    assert ground(Plain(), REQ)["evidence"][0]["id"] == "citetrail:fees@2026-01-01"
+
+
+def test_unit_b3_every_emitted_reason_is_a_known_final_or_transient_class():
+    for code, reason in REASONS.items():
+        assert reason in FINAL_REASONS | TRANSIENT_REASONS, code
+
+
+def test_int_b3_transient_and_final_none_replies(backend_for):
+    step_out = call(backend_for, *["nonsense"] * 8)[0]
+    assert step_out["status"] == "none" and step_out["reason"] in TRANSIENT_REASONS
+    gate = call(backend_for, opened(CARDS), said("It is £99.", CARDS))[0]
+    assert gate["status"] == "none" and gate["reason"] in FINAL_REASONS
+
+
+def test_edge_b3_an_unknown_failure_code_or_none_is_a_decline_not_an_outage():
+    from citetrail.contract import Answer
+
+    class Odd:
+        bundle = type("B", (), {"index_version": "v"})()
+
+        def __init__(self, failures):
+            self.failures = failures
+
+        def answer(self, *args, **kw):
+            return Answer("replaced", "no", failures=self.failures)
+
+    for failures in (["brand_new_code"], []):
+        r = ground(Odd(failures), REQ)
+        assert r["status"] == "none" and r["reason"] == "below_gate" and r["evidence"] == []
+
+
+def test_unit_s2_max_items_is_clamped_never_rejected(backend_for):
+    r, _ = call(backend_for, opened(CARDS), said("The late fee is £12.", CARDS), max_items=10**9)
+    assert r["status"] == "found" and len(r["evidence"]) == 1 and "notes" not in r
+
+
+def test_unit_s8_truncation_is_a_note_and_never_a_degraded_none(backend_for):
+    r, _ = call(
+        backend_for,
+        opened(CARDS), opened("/docs/both.md"),
+        said("£12 and £7", CARDS, "/docs/both.md"),
+        labels=("public", "verified"), max_items=1,
+    )  # fmt: skip
+    assert r["status"] == "found" and len(r["evidence"]) == 1 and r["notes"] == ["truncated"]
+    assert "degraded" not in r
+    kept, _ = call(
+        backend_for,
+        opened(CARDS), opened("/docs/both.md"),
+        said("£12 and £7", CARDS, "/docs/both.md"),
+        labels=("public", "verified"), max_items=2,
+    )  # fmt: skip
+    assert len(kept["evidence"]) == 2 and "notes" not in kept
+
+
+@pytest.mark.parametrize("ms", [0, -1, -5000])
+def test_edge_s9_a_deadline_already_spent_is_none_deadline_without_a_model_call(backend_for, ms):
+    r, llm = call(backend_for, opened(CARDS), said("x", CARDS), deadline_ms=ms)
+    assert r["status"] == "none" and r["reason"] == "deadline" and r["evidence"] == []
+    assert llm.shown == []
+    assert r["index_version"] and r["provider"]["name"] == "citetrail"

@@ -9,7 +9,7 @@ from citetrail import server as srv
 from citetrail.backend import OKFBackend
 from citetrail.bundle import Bundle
 from citetrail.llm import OllamaClient
-from citetrail.server import MAX_BODY_BYTES, Invalid, make_server, validate
+from citetrail.server import MAX_BODY_BYTES, Invalid, Unsupported, make_server, validate
 from conftest import opened, said
 
 TOKEN = "s3cret-token"
@@ -56,7 +56,7 @@ def serve(make_bundle):
 
 
 def post(url, body=GOOD, token=TOKEN, **kw):
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    headers = ({"Authorization": f"Bearer {token}"} if token else {}) | kw.pop("headers", {})
     return httpx.post(url + "/v1/ground", json=body, headers=headers, trust_env=False, **kw)
 
 
@@ -83,8 +83,6 @@ def test_unit_validate_accepts_every_optional_field():
     "body, field",
     [
         (None, "body"), ([], "body"), ("x", "body"), (1, "body"), ([GOOD], "body"),
-        ({**GOOD, "extra": 1}, "unknown_field"),
-        ({**GOOD, "Query": "x"}, "unknown_field"),
         ({k: v for k, v in GOOD.items() if k != "query"}, "query"),
         ({**GOOD, "query": None}, "query"), ({**GOOD, "query": 5}, "query"),
         ({**GOOD, "query": ["a"]}, "query"), ({**GOOD, "query": ""}, "query"),
@@ -111,7 +109,7 @@ def test_unit_validate_accepts_every_optional_field():
         ({**GOOD, "include_superseded": "yes"}, "include_superseded"),
         ({**GOOD, "include_superseded": 1}, "include_superseded"),
         ({**GOOD, "want_draft": "false"}, "want_draft"),
-        ({**GOOD, "max_items": 0}, "max_items"), ({**GOOD, "max_items": 6}, "max_items"),
+        ({**GOOD, "max_items": 0}, "max_items"), ({**GOOD, "max_items": -1}, "max_items"),
         ({**GOOD, "max_items": "2"}, "max_items"), ({**GOOD, "max_items": True}, "max_items"),
         ({**GOOD, "max_items": 1.0}, "max_items"),
         ({**GOOD, "tags": ["x"]}, "tags"), ({**GOOD, "tags": "x"}, "tags"),
@@ -206,9 +204,12 @@ def test_int_health_and_ready_need_no_token(serve):
 def test_int_capabilities(serve):
     _, _, url = serve(cap=3)
     caps = get(url, "/v1/capabilities").json()
-    assert caps["contract"] == "0.1" and caps["provenance"] == "quotable"
+    assert caps["contract"] == "0.2" and caps["provenance"] == "quotable"
     assert caps["labels"] == ["Public", "public", "verified"] and caps["tags"] == []
-    assert caps["supports"] == {"draft": False, "as_of": True} and caps["p95_ms"] is None
+    assert caps["supports"] == {
+        "draft": False, "as_of": True, "include_superseded": True, "tags": False,
+    }  # fmt: skip
+    assert caps["p95_ms"] is None
     limits = caps["limits"]
     assert limits["max_query_chars"] == 500 and limits["max_concurrency"] == 3
     assert limits["max_item_chars"] > 0 and limits["max_body_bytes"] == MAX_BODY_BYTES
@@ -220,7 +221,7 @@ def test_int_ground_found(serve):
     r = post(url)
     body = r.json()
     assert r.status_code == 200 and body["status"] == "found"
-    assert body["evidence"][0]["id"] == "citetrail:fees-cards@2026-01-01"
+    assert body["evidence"][0]["id"] == "citetrail:docs/fees-cards@2026-01-01"
     assert body["index_version"] == get(url, "/v1/capabilities").json()["index_version"]
 
 
@@ -312,7 +313,6 @@ def test_int_insecure_localhost_needs_no_token_but_a_local_host_header(serve):
     "body, field",
     [
         ({**GOOD, "labels": []}, "labels"),
-        ({**GOOD, "unknown": 1}, "unknown_field"),
         ({**GOOD, "query": "a" * 501}, "query"),
         ({**GOOD, "query": "  "}, "query"),
         ({**GOOD, "deadline_ms": 0}, "deadline_ms"),
@@ -385,7 +385,8 @@ def test_int_model_failure_is_a_fixed_503_with_no_detail(serve, capsys):
     secret = "SECRETCANARY /etc/shadow http://ollama.internal:11434 salary"
     _, _, url = serve(Model(fail=secret))
     r = post(url, {**GOOD, "query": "QUERYCANARY"})
-    assert r.status_code == 503 and r.json() == {"error": "unavailable"}
+    assert r.status_code == 503 and r.json() == {"error": "unavailable", "retry_after_ms": 1000}
+    assert r.headers["retry-after"] == "1"
     err = capsys.readouterr().err
     assert "CANARY" not in r.text + err and "ollama" not in r.text + err and "/etc" not in err
 
@@ -457,7 +458,7 @@ def test_int_three_requests_with_a_cap_of_two(serve):
     assert model.entered.acquire(timeout=5) and model.entered.acquire(timeout=5)
     third = post(url)  # both slots are held by requests parked inside the model
     assert third.status_code == 429 and third.headers["retry-after"] == "1"
-    assert third.json() == {"error": "busy"}
+    assert third.json() == {"error": "busy", "retry_after_ms": 1000}
     assert get(url, "/healthz", token=None).status_code == 200  # health is not capped
     gate.set()
     for t in first:
@@ -555,21 +556,21 @@ def test_int_readyz_pings_ollama_and_never_generates(ready_up):
 def test_int_readyz_503_when_the_model_is_unreachable(ready_up):
     _, url = ready_up(ollama(DOWN, []))
     r = get(url, "/readyz", token=None)
-    assert r.status_code == 503 and r.json() == {"error": "unavailable"}
+    assert r.status_code == 503 and r.json() == {"error": "unavailable", "retry_after_ms": 1000}
     assert "secret" not in r.text and "refused" not in r.text
 
 
 def test_int_readyz_503_when_ollama_answers_an_error(ready_up):
     _, url = ready_up(ollama(lambda request: httpx.Response(500, text="/etc/leak"), []))
     r = get(url, "/readyz", token=None)
-    assert r.status_code == 503 and r.json() == {"error": "unavailable"}
+    assert r.status_code == 503 and r.json() == {"error": "unavailable", "retry_after_ms": 1000}
 
 
 def test_int_readyz_503_when_the_bundle_is_missing(serve):
     _, server, url = serve()
     server.backend.bundle = None  # a backend that lost its bundle
     r = get(url, "/readyz", token=None)
-    assert r.status_code == 503 and r.json() == {"error": "unavailable"}
+    assert r.status_code == 503 and r.json() == {"error": "unavailable", "retry_after_ms": 1000}
 
 
 def test_int_readyz_503_when_the_index_version_is_empty(serve, tmp_path):
@@ -612,3 +613,185 @@ def test_int_readyz_needs_no_token_and_ping_sends_no_question(ready_up):
     _, url = ready_up(ollama(lambda r: (seen.append(r.content), UP(r))[1], []))
     get(url, "/readyz?q=QUERYCANARY", token=None)
     assert seen == [b""]
+
+
+# --- contract v0.2: provider rules ----------------------------------------------------------
+# B1 unknown fields, S2 clamp, S1 error body, S9 deadline from receipt, S10 trace, 422 unsupported
+
+
+def test_unit_b1_unknown_request_fields_are_ignored_and_dropped():
+    got = validate({**GOOD, "extra": 1, "Query": "x", "trace_id": "t"})
+    assert got == validate(GOOD)  # nothing unknown survives into the call
+
+
+def test_unit_s2_a_larger_max_items_is_accepted_not_rejected():
+    for n in (6, 100, 10**30):
+        assert validate({**GOOD, "max_items": n})["max_items"] == n  # ground clamps it
+    for bad in (0, -1, "2", True, 1.0):
+        with pytest.raises(Invalid):
+            validate({**GOOD, "max_items": bad})
+
+
+def test_unit_unsupported_field_is_its_own_error_and_still_an_invalid():
+    with pytest.raises(Unsupported) as err:
+        validate({**GOOD, "tags": ["loans"]})
+    assert str(err.value) == "tags" and isinstance(err.value, Invalid)
+    with pytest.raises(Invalid) as err:
+        validate({**GOOD, "tags": "loans"})  # not a list: malformed, not unsupported
+    assert not isinstance(err.value, Unsupported)
+    assert validate({**GOOD, "tags": []})["tags"] == []  # empty narrows nothing
+
+
+def test_int_b1_unknown_fields_are_ignored_over_http(serve):
+    _, _, url = serve()
+    r = post(url, {**GOOD, "extra": {"a": 1}, "want_spans": True})
+    assert r.status_code == 200 and r.json()["status"] == "found"
+
+
+def test_int_unsupported_field_is_422_unsupported_field(serve):
+    _, _, url = serve()
+    r = post(url, {**GOOD, "tags": ["loans"]})
+    assert r.status_code == 422
+    assert r.json() == {"error": "unsupported_field", "field": "tags"}
+    assert get(url, "/v1/capabilities").json()["supports"]["tags"] is False
+    assert post(url, {**GOOD, "tags": "loans"}).json() == {"error": "invalid", "field": "tags"}
+
+
+def test_int_s2_max_items_above_the_limit_is_clamped_not_422(serve):
+    _, _, url = serve()
+    limit = get(url, "/v1/capabilities").json()["limits"]["max_items"]
+    for n in (limit, limit + 1, 10**30):
+        r = post(url, {**GOOD, "max_items": n})
+        assert r.status_code == 200 and len(r.json()["evidence"]) <= limit
+    assert post(url, {**GOOD, "max_items": 0}).status_code == 422
+
+
+def test_int_s3_capabilities_carry_index_version_and_supports(serve):
+    _, _, url = serve()
+    caps = get(url, "/v1/capabilities").json()
+    assert isinstance(caps["index_version"], str) and caps["index_version"]
+    assert isinstance(caps["supports"], dict) and caps["supports"]
+    assert all(isinstance(v, bool) for v in caps["supports"].values())
+    # a field the provider supports is one it may be sent
+    assert (
+        caps["supports"]["as_of"] is True
+        and post(url, {**GOOD, "as_of": "2026-06-01"}).status_code == 200
+    )
+
+
+def test_int_s1_every_error_has_an_error_string_and_retry_hints(serve):
+    gate = threading.Event()
+    model, _, url = serve(Model(hold=gate), cap=1)
+    held = threading.Thread(target=lambda: post(url))
+    held.start()
+    assert model.entered.acquire(timeout=5)
+    busy = post(url)
+    gate.set()
+    held.join(10)
+    assert busy.status_code == 429 and busy.headers["retry-after"] == "1"
+    assert busy.json() == {"error": "busy", "retry_after_ms": 1000}
+    _, _, down = serve(Model(fail="x"))
+    r503 = post(down)
+    assert r503.status_code == 503 and r503.headers["retry-after"] == "1"
+    assert r503.json()["retry_after_ms"] == 1000
+    auth = {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"}
+    codes = {
+        401: post(url, token="bad"), 404: get(url, "/nope"), 405: get(url, "/v1/ground"),
+        413: httpx.post(url + "/v1/ground", content=b"x" * (MAX_BODY_BYTES + 1), headers=auth,
+                        trust_env=False),
+        415: httpx.post(url + "/v1/ground", content=b"{}", trust_env=False,
+                        headers=auth | {"Content-Type": "text/plain"}),
+        422: post(url, {**GOOD, "labels": []}),
+    }  # fmt: skip
+    for status, r in codes.items():
+        assert r.status_code == status, status
+        assert isinstance(r.json()["error"], str) and r.json()["error"], status
+
+
+def test_int_s1_an_unexpected_bug_is_a_500_with_an_error_body(serve, monkeypatch):
+    _, _, url = serve()
+
+    def boom(self):
+        raise RuntimeError("SECRETCANARY")
+
+    monkeypatch.setattr(srv.Handler, "_authorised", boom)
+    r = post(url)
+    assert r.status_code == 500 and r.json() == {"error": "internal"}
+    assert "CANARY" not in r.text
+
+
+def test_int_s9_the_deadline_is_clamped_to_the_declared_maximum(serve):
+    _, _, url = serve()
+    declared = get(url, "/v1/capabilities").json()["limits"]["max_deadline_ms"]
+    assert declared == srv.MAX_DEADLINE_MS == 600_000
+    assert validate({**GOOD, "deadline_ms": declared + 1})["deadline_ms"] == declared
+    assert post(url, {**GOOD, "deadline_ms": declared * 10}).status_code == 200
+
+
+def _slow_post(url, body, pause):
+    """POST whose body arrives pause seconds after the headers (a slow host or a busy network)."""
+    import socket
+
+    raw = json.dumps(body).encode()
+    host, port = url.removeprefix("http://").split(":")
+    sock = socket.create_connection((host, int(port)))
+    head = (f"POST /v1/ground HTTP/1.1\r\nHost: {host}:{port}\r\n"
+            f"Authorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(raw)}\r\nConnection: close\r\n\r\n")  # fmt: skip
+    sock.sendall(head.encode())
+    time.sleep(pause)
+    sock.sendall(raw)
+    data = b""
+    while chunk := sock.recv(65536):
+        data += chunk
+    sock.close()
+    return data.partition(b"\r\n\r\n")[2]
+
+
+def test_int_s9_time_spent_before_the_call_counts_against_deadline_ms(serve):
+    model, _, url = serve()
+    body = json.loads(_slow_post(url, {**GOOD, "deadline_ms": 100}, 0.3))
+    assert body["status"] == "none" and body["reason"] == "deadline"
+    assert model.shown == []  # no model call: the time was already gone
+    body = json.loads(_slow_post(url, {**GOOD, "deadline_ms": 5000}, 0.05))
+    assert body["status"] == "found"
+
+
+TP = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+TRACE_ID = "4bf92f3577b34da6a3ce929d0e0e4736"
+
+
+def test_int_s10_traceparent_is_continued_and_its_id_logged(serve, capsys):
+    from opentelemetry import trace
+
+    seen = []
+
+    class Tracing(Model):
+        def chat(self, messages, json_mode=False, **opts):
+            seen.append(format(trace.get_current_span().get_span_context().trace_id, "032x"))
+            return super().chat(messages, json_mode, **opts)
+
+    _, _, url = serve(Tracing())
+    r = post(url, {**GOOD, "query": "QUERYCANARY"},
+             headers={"traceparent": TP, "tracestate": "k=v"})  # fmt: skip
+    assert r.status_code == 200 and set(seen) == {TRACE_ID}
+    line = capsys.readouterr().err.strip()
+    assert line.startswith("POST /v1/ground 200 ") and line.endswith(f"ms trace={TRACE_ID}")
+    assert "QUERYCANARY" not in line and "k=v" not in line
+
+
+@pytest.mark.parametrize(
+    "header",
+    ["", "garbage", TP.upper(), TP[:-3], "00-" + "0" * 32 + "-00f067aa0ba902b7-01", TP + "-x" * 50],
+)  # fmt: skip
+def test_edge_s10_a_bad_traceparent_is_ignored_not_an_error(serve, capsys, header):
+    _, _, url = serve()
+    r = post(url, headers={"traceparent": header})
+    assert r.status_code == 200
+    assert "trace=" not in capsys.readouterr().err
+
+
+def test_int_s10_no_traceparent_logs_the_old_line(serve, capsys):
+    _, _, url = serve()
+    post(url)
+    assert capsys.readouterr().err.strip().split()[-1].endswith("ms")

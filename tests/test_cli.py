@@ -117,7 +117,8 @@ def test_serve_runs_the_real_server_over_mutual_tls(make_bundle, tmp_path, pki):
         # the model is unreachable (port 9): one fixed 503, no detail
         body = {"query": "QUERYCANARY", "labels": ["public"], "deadline_ms": 2000}
         r = get.post(url + "/v1/ground", json=body, headers=headers)
-        assert r.status_code == 503 and r.json() == {"error": "unavailable"}
+        assert r.status_code == 503
+        assert r.json() == {"error": "unavailable", "retry_after_ms": 1000}
     finally:
         proc.terminate()
         err = proc.communicate(timeout=10)[1]
