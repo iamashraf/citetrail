@@ -1,12 +1,15 @@
 """Who may write: tokens, client identities, and what the audit line may hold."""
 
+import socket
+import ssl
+
 import httpx
 import pytest
 
 from citetrail.backend import OKFBackend
 from citetrail.ingest import Store
 from citetrail.ingest_record import parse_put, record_sha256
-from citetrail.server import make_server
+from citetrail.server import make_server, tls_context
 from ingest_support import CANARY, GROUND, ID_R, ID_W, READ, WRITE, Model, put_body
 
 # --- auth ------------------------------------------------------------------------------------
@@ -105,3 +108,56 @@ def test_write_routes_need_the_write_san_and_read_routes_the_read_san(mtls):
     assert (
         worker.put(url + "/v1/documents/fees-b", json=body, headers=auth(READ)).status_code == 401
     )
+
+
+def test_a_write_only_identity_cannot_read_even_with_no_read_list(start, pki):
+    ctx = tls_context(pki.server.crt, pki.server.key, pki.ca)
+    api = start(ctx=ctx, write_sans=(ID_W,))  # no client_sans: reads were open to any identity
+    cert = pki.client_with("w", uri=ID_W)
+    c = ssl.create_default_context(cafile=pki.ca)
+    c.load_cert_chain(cert.crt, cert.key)
+    api.http = httpx.Client(verify=c, trust_env=False, timeout=10)
+    assert api.put().status_code == 200
+    assert api.caps().status_code == 403
+
+
+def test_the_server_refuses_overlapping_or_missing_identities(tmp_path, pki):
+    store = Store(tmp_path / "source", tmp_path / "bundle")
+    store.start()
+    ctx = tls_context(pki.server.crt, pki.server.key, pki.ca)
+    base = {"write_token": WRITE, "store": store, "tls": ctx}
+    backend = OKFBackend(store.bundle, Model())
+    with pytest.raises(ValueError, match="write identity"):
+        make_server(backend, READ, **base)
+    with pytest.raises(ValueError, match="both"):
+        make_server(backend, READ, client_sans=(ID_W,), write_sans=(ID_W,), **base)
+
+
+def test_a_bad_content_length_is_a_client_error_not_a_crash(api):
+    host, port = api.url.removeprefix("http://").split(":")
+    with socket.create_connection((host, int(port)), timeout=5) as s:
+        s.sendall(
+            f"PUT /v1/documents/fees-a HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {WRITE}\r\n"
+            "Content-Type: application/json\r\nContent-Length: abc\r\n"
+            "Connection: close\r\n\r\n{}".encode()
+        )
+        status = s.recv(64).split()[1]
+    assert status in (b"400", b"411", b"413", b"422")
+
+
+def test_a_bug_is_a_500_and_a_full_disk_is_a_503(api, monkeypatch):
+    def fails(error):
+        def boom(*a, **k):
+            raise error
+
+        return boom
+
+    monkeypatch.setattr(api.store, "put", fails(RuntimeError("bug")))
+    assert api.put().status_code == 500
+    monkeypatch.setattr(api.store, "put", fails(OSError("disk full")))
+    assert api.put().status_code == 503
+
+
+def test_methods_the_route_does_not_take_list_what_it_does(api):
+    r = api.call("POST", "/v1/documents/fees-a")
+    assert r.status_code == 405 and r.headers["Allow"] == "GET, PUT, DELETE"

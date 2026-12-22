@@ -41,11 +41,9 @@ Contract v0.2 (DRAFT): `reports/contract-v0.2.openapi.yaml`, a copy in `tests/co
 | Errors | `{error, field?, retry_after_ms?}`. Retry-After on 429 and 503. |
 | Version | `/v1`. `capabilities.contract` is `"0.2"`. `index_version` and `supports` are required. |
 
-The server code follows v0.1 until the provider work for v0.2 lands. v0.1 is still tested via `tests/contract-v0.1.openapi.yaml`.
-
 ## Ingest (contract v0.3, optional)
 
-Set `CITETRAIL_WRITE_TOKEN` (it must differ from `CITETRAIL_TOKEN`) and the server also takes `PUT`, `DELETE` and `GET` on `/v1/documents/{id}` and `GET /v1/documents`. Documents live in `--source` (default `data/source`, not in git) and the bundle is rebuilt from them at start and after each write. `--tls-ingest-san` limits the write routes to one client identity. `--ingest-label` (repeatable) limits the labels a document may carry. Without the write token the routes are 404 and `supports.ingest` is absent. Contract: `tests/contract-v0.3.openapi.yaml`, rules I1 to I8 in `tests/conformance/CASES.md`.
+Set `CITETRAIL_WRITE_TOKEN` (it must differ from `CITETRAIL_TOKEN`) and the server also takes `PUT`, `DELETE` and `GET` on `/v1/documents/{id}` and `GET /v1/documents`. Documents live in `--source` (default `data/source`, not in git) and the bundle is rebuilt from them at start and after each write. Over mutual TLS `--tls-ingest-san` (repeatable) is required: it names who may write, and an identity may not also be in `--tls-client-san`. `--ingest-label` (repeatable) limits the labels a document may carry. Without the write token the routes are 404 and `supports.ingest` is absent. Contract: `tests/contract-v0.3.openapi.yaml`, rules I1 to I8 in `tests/conformance/CASES.md`.
 
 ```
 export CITETRAIL_WRITE_TOKEN=$(openssl rand -hex 16)

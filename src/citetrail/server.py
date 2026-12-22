@@ -18,16 +18,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from citetrail import documents_api, telemetry
 from citetrail.capabilities import capabilities
 from citetrail.contract import KnowledgeBackend
-from citetrail.errors import Invalid, Unsupported
+from citetrail.errors import RETRY, RETRY_MS, UNAVAILABLE, Invalid, Unsupported
 from citetrail.ground import ground
 from citetrail.ground_request import MAX_BODY_BYTES, MAX_DEADLINE_MS, validate  # noqa: F401
 from citetrail.ingest import Store
 
 HOST = "127.0.0.1"
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
-RETRY_MS = 1000
-RETRY = {"Retry-After": str(RETRY_MS // 1000)}  # on every 429 and 503
-UNAVAILABLE = {"error": "unavailable", "retry_after_ms": RETRY_MS}
 READY_TTL_S = 5.0  # how long a model reachability answer is reused
 ROUTES = {
     ("POST", "/v1/ground"): "ground",
@@ -123,6 +120,12 @@ class Handler(BaseHTTPRequestHandler):
         """Per-route client identity. No list means any cert the CA signed (the CLI warns)."""
         return not (self.server.tls and sans) or san_allowed(self.peer_cert, sans)
 
+    def _read_ok(self) -> bool:
+        """The read identity. A write-only identity may not read, even with no read list."""
+        if self.server.client_sans:
+            return self._sans_ok(self.server.client_sans)
+        return not (self.server.tls and san_allowed(self.peer_cert, self.server.write_sans))
+
     def identity_ok(self) -> bool:
         """The write identity, for the document routes."""
         return self._sans_ok(self.server.write_sans)
@@ -172,7 +175,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(405, {"error": "method_not_allowed"}, {"Allow": allowed[0]})
         if path.startswith("/v1/") and not self._authorised():
             return self._send(401, {"error": "unauthorized"}, {"WWW-Authenticate": "Bearer"})
-        if path.startswith("/v1/") and not self._sans_ok(self.server.client_sans):
+        if path.startswith("/v1/") and not self._read_ok():
             return self._send(403, {"error": "forbidden"})  # a write-only identity cannot read
         match ROUTES[self.command, path]:
             case "ground":
@@ -260,6 +263,10 @@ def make_server(
         raise ValueError("a server without a token may only listen on a loopback address")
     if write_token is not None and (store is None or write_token == token or not write_token):
         raise ValueError("ingest needs a store and a write token that differs from the read token")
+    if write_token is not None and tls is not None and not write_sans:
+        raise ValueError("ingest over mutual TLS needs a write identity (write_sans)")
+    if set(client_sans) & set(write_sans):
+        raise ValueError("a client identity may not be both a read and a write identity")
     if write_token is None and (store is not None or write_sans):
         raise ValueError("a store or write identity without a write token")
     server = _Server((host, port), Handler)

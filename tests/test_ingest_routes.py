@@ -193,12 +193,13 @@ def test_list_filters_and_bad_filters(api):
     api.delete("fees-z")
     only = api.call("GET", "/v1/documents?state=withdrawn").json()["documents"]
     assert [d["id"] for d in only] == ["fees-z"]
-    assert api.call("GET", "/v1/documents?updated_since=2999-01-01T00:00:00").json() == {
+    assert api.call("GET", "/v1/documents?updated_since=2999-01-01T00:00:00%2B00:00").json() == {
         "documents": []
     }
     assert api.call("GET", "/v1/documents?state=bogus").json()["field"] == "state"
     assert (
         api.call("GET", "/v1/documents?updated_since=yesterday").json()["field"] == "updated_since"
+        and api.call("GET", "/v1/documents?updated_since=2000-01-01T00:00:00").status_code == 422
     )
 
 
@@ -218,7 +219,7 @@ def test_ingest_on_declares_limits_id_rules_and_labels(start):
     assert caps["supports"]["ingest"] is True and caps["supports"]["ingest_async"] is False
     limits = caps["limits"]
     assert limits["max_document_bytes"] == 1000 and limits["max_documents"] == 1000
-    assert limits["max_ingest_body_bytes"] == 1000 + 16 * 1024
+    assert limits["max_ingest_body_bytes"] == 6 * 1000 + 16 * 1024
     assert sorted(limits["reserved_ids"]) == ["index", "log", "readme"]
     pattern = re.compile(limits["document_id_pattern"])
     assert pattern.fullmatch("fees-cards-2026") and not pattern.fullmatch("Fees")

@@ -6,14 +6,12 @@ from typing import Protocol
 from urllib.parse import parse_qs, unquote
 
 from citetrail.bundle import DOC_ID
-from citetrail.errors import Invalid
+from citetrail.errors import RETRY, UNAVAILABLE, Invalid
 from citetrail.ingest import Store
 from citetrail.ingest_record import Rejected
 
 PREFIX = "/v1/documents"
 STATES = ("pending", "indexed", "failed", "withdrawn")
-UNAVAILABLE = {"error": "unavailable", "retry_after_ms": 1000}
-RETRY = {"Retry-After": "1"}
 
 
 class Exchange(Protocol):
@@ -43,14 +41,17 @@ def audit(ex: Exchange, op: str, doc_id: str, **seen: object) -> None:
 
 
 def _listing(store: Store, args: dict) -> tuple[int, dict]:
-    state, since = args.get("state", [""])[0], args.get("updated_since", [""])[0]
+    state, raw = args.get("state", [""])[0], args.get("updated_since", [""])[0]
     if state and state not in STATES:
         raise Rejected(422, "invalid", "state")
-    try:
-        if since:
-            datetime.fromisoformat(since)
-    except ValueError:
-        raise Rejected(422, "invalid", "updated_since") from None
+    since = None
+    if raw:
+        try:
+            since = datetime.fromisoformat(raw)
+        except ValueError:
+            raise Rejected(422, "invalid", "updated_since") from None
+        if since.tzinfo is None:  # a time without a zone means different things to the two sides
+            raise Rejected(422, "invalid", "updated_since")
     found, nxt = store.list(args.get("cursor", [""])[0], state, since)
     return 200, {"documents": found, **({"next": nxt} if nxt else {})}
 
@@ -82,13 +83,14 @@ def serve(ex: Exchange, store: Store | None, write_token: str, path: str, query:
         return ex._send(404, {"error": "not_found"})
     allowed = ("GET",) if doc_id is None else ("GET", "PUT", "DELETE")
     if ex.command not in allowed:
-        return ex._send(405, {"error": "method_not_allowed"}, {"Allow": allowed[0]})
+        return ex._send(405, {"error": "method_not_allowed"}, {"Allow": ", ".join(allowed)})
     if not ex.bearer_ok(write_token):
         return ex._send(401, {"error": "unauthorized"}, {"WWW-Authenticate": "Bearer"})
     if not ex.identity_ok():
         return ex._send(403, {"error": "forbidden"})
     args = parse_qs(query)
-    seen = {"bytes": int(ex.headers.get("Content-Length", "0") or 0)} if doc_id else {}
+    length = str(ex.headers.get("Content-Length", ""))
+    seen = {"bytes": int(length) if length.isdigit() else 0} if doc_id else {}
     try:
         if doc_id is None:
             return ex._send(*_listing(store, args))
@@ -106,8 +108,11 @@ def serve(ex: Exchange, store: Store | None, write_token: str, path: str, query:
             err.status,
             {"error": err.error, **({"field": err.field} if err.field else {})},
         )
-    except Exception:  # disk full, a failed rebuild: nothing was swapped, the old bundle serves
+    except OSError:  # disk full, a failed rebuild: nothing was swapped, the old bundle serves
         audit(ex, ex.command.lower(), doc_id or "-", result="unavailable", **seen)
         return ex._send(503, UNAVAILABLE, RETRY)
+    except Exception:  # a bug is a 500, not a "retry later" the host would repeat forever
+        audit(ex, ex.command.lower(), doc_id or "-", result="error", **seen)
+        raise
     audit(ex, ex.command.lower(), doc_id or "-", result=out["error"], **seen)
     return ex._send(status, out, RETRY if status == 503 else None)

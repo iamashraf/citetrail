@@ -1,5 +1,6 @@
 """The /v1/ground request body: its limits and its validation."""
 
+import re
 import unicodedata
 from datetime import date
 
@@ -47,7 +48,7 @@ def validate(body: object) -> dict:
     as_of = body.get("as_of")
     if as_of is not None:
         try:
-            if not isinstance(as_of, str) or len(as_of) != 10:
+            if not isinstance(as_of, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", as_of):
                 raise ValueError
             date.fromisoformat(as_of)
         except ValueError:

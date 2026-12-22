@@ -113,10 +113,9 @@ def serve(
                 err=True,
             )
         if write_token and not tls_ingest_san:
-            typer.echo(
-                "WARNING: no --tls-ingest-san: any client identity from the client CA may write.",
-                err=True,
-            )
+            refuse("ingest over mutual TLS needs --tls-ingest-san: say who may write")
+        if set(tls_client_san or ()) & set(tls_ingest_san or ()):
+            refuse("an identity may not be in both --tls-client-san and --tls-ingest-san")
     store = None
     try:
         if write_token:

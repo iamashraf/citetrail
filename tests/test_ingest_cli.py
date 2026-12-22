@@ -101,3 +101,14 @@ def test_build_takes_the_bundle_lock_and_swaps_atomically(tmp_path):
     assert r.exit_code == 0 and "33 concepts" in r.output
     assert (tmp_path / "bundle").is_symlink() and (tmp_path / ".bundle.lock").exists()
     assert not (tmp_path / "docs" / ".lock").exists()
+
+
+def test_ingest_over_tls_needs_a_write_san_and_no_overlap(pki):
+    tls = ["--tls-cert", str(pki.server.crt), "--tls-key", str(pki.server.key),
+           "--tls-client-ca", str(pki.ca)]  # fmt: skip
+    env = {"CITETRAIL_TOKEN": READ, "CITETRAIL_WRITE_TOKEN": WRITE}
+    r = run(*tls, env=env)
+    assert r.exit_code == 2 and "--tls-ingest-san" in r.output
+    both = ["--tls-client-san", "spiffe://x", "--tls-ingest-san", "spiffe://x"]
+    r = run(*tls, *both, env=env)
+    assert r.exit_code == 2 and "both" in r.output

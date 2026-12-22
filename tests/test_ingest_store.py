@@ -1,5 +1,7 @@
 """The ingest store without HTTP: revisions, tombstones, editions, listing."""
 
+from datetime import UTC, datetime
+
 from citetrail import bundle as okf
 from citetrail import ingest
 from citetrail.ingest import Store
@@ -171,8 +173,8 @@ def test_list_filters_by_state_and_updated_since(store):
     store.withdraw("fees-b")
     assert [d["id"] for d in store.list(state="indexed")[0]] == ["fees-a"]
     assert [d["id"] for d in store.list(state="withdrawn")[0]] == ["fees-b"]
-    assert store.list(since="2999-01-01T00:00:00")[0] == []
-    assert len(store.list(since="2000-01-01T00:00:00")[0]) == 2
+    assert store.list(since=datetime(2999, 1, 1, tzinfo=UTC))[0] == []
+    assert len(store.list(since=datetime(2000, 1, 1, tzinfo=UTC))[0]) == 2
 
 
 def test_state_carries_what_a_reconciler_needs_to_diff(store):

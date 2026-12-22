@@ -116,3 +116,23 @@ def test_the_effective_date_may_be_today_or_tomorrow_but_not_later():
         parse_put("fees-a", body(effective_date=ok.isoformat()), None, 10_000)
     late = body(effective_date=(now + timedelta(days=2)).isoformat())
     assert reject(parse_put, "fees-a", late, None, 10_000) == (422, "invalid", "effective_date")
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("effective_date", "2026-1-01"),
+        ("effective_date", "２０２６-01-01"),
+        ("effective_date", "2026-W01-1"),
+        ("labels", ["public ", "x"]),
+        ("labels", ["has space"]),
+        ("labels", ["-lead"]),
+        ("labels", ["x" * 65]),
+        ("tags", ["t"] * 33),
+        ("tags", ["t" * 65]),
+        ("approved_by", "a" * 257),
+        ("source", "s" * 257),
+    ],
+)
+def test_shapes_are_exact(key, value):
+    assert reject(parse_put, "fees-a", body(**{key: value}), None, 10_000)[:2] == (422, "invalid")

@@ -25,6 +25,7 @@ from citetrail.bundle import RESERVED, Bundle, InvalidDocument, check_id
 from citetrail.generations import Generations, bundle_lock, fsync_dir, write_file
 from citetrail.ingest_record import (
     BODY_SLACK,
+    JSON_ESCAPE,
     MAX_DOCUMENT_BYTES,
     MAX_DOCUMENTS,
     Rejected,
@@ -75,7 +76,7 @@ class Store:
 
     @property
     def max_body(self) -> int:
-        return self.max_bytes + BODY_SLACK
+        return self.max_bytes * JSON_ESCAPE + BODY_SLACK
 
     # -- state ------------------------------------------------------------------------------
 
@@ -96,13 +97,15 @@ class Store:
         return self._state(doc_id, entry) if entry else None
 
     def list(
-        self, cursor: str = "", state: str = "", since: str = ""
+        self, cursor: str = "", state: str = "", since: datetime | None = None
     ) -> tuple[list[dict], str | None]:
         """Ids after cursor in order, optionally one state only, or updated at or after since."""
         manifest = self._manifest()
         ids = sorted(
             i for i, e in manifest.items()
-            if i > cursor and state in ("", e["state"]) and e["updated_at"] >= since
+            if i > cursor
+            and state in ("", e["state"])
+            and (since is None or datetime.fromisoformat(e["updated_at"]) >= since)
         )  # fmt: skip
         page = ids[:PAGE]
         return [self._state(i, manifest[i]) for i in page], (page[-1] if len(ids) > PAGE else None)

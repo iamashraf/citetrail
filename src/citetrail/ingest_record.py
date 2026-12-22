@@ -2,16 +2,23 @@
 
 import hashlib
 import json
+import re
 from datetime import UTC, date, datetime, timedelta
 
 from citetrail import bundle as okf
 from citetrail.bundle import InvalidDocument, check_document, check_id
+from citetrail.ground_request import MAX_LABELS
 
 MAX_DOCUMENT_BYTES = 262_144
 MAX_DOCUMENTS = 1000
 BODY_SLACK = 16 * 1024  # the JSON around the text
-MAX_LABELS, MAX_LABEL_CHARS = 32, 64
+JSON_ESCAPE = 6  # a control character in ASCII-escaped JSON is six bytes: size the body for it
+DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+LABEL = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}"
+)  # one shape, so nothing hides by a stray space
 MAX_SUPERSEDES = 16
+MAX_TAGS, MAX_TAG_CHARS, MAX_TEXT_FIELD = 32, 64, 256
 BOM = chr(0xFEFF)
 HASHED = ("id", "text", "labels", "effective_date", "tags", "approved_by", "source", "supersedes")
 
@@ -86,12 +93,12 @@ def parse_put(doc_id: str, body: object, allowed: frozenset[str] | None, max_byt
     if (
         not isinstance(labels, list)
         or not 0 < len(labels) <= MAX_LABELS
-        or not all(_clean(x) and x.strip() and len(x) <= MAX_LABEL_CHARS for x in labels)
+        or not all(_clean(x) and LABEL.fullmatch(x) for x in labels)
     ):
         raise invalid("labels")
     stamp = body.get("effective_date")
     try:
-        if not _clean(stamp) or len(stamp) != 10:
+        if not _clean(stamp) or not DATE.fullmatch(stamp):
             raise ValueError
         day = date.fromisoformat(stamp)
     except ValueError:
@@ -99,14 +106,21 @@ def parse_put(doc_id: str, body: object, allowed: frozenset[str] | None, max_byt
     if day > datetime.now(UTC).date() + timedelta(days=1):  # a day of slack for clock zones
         raise invalid("effective_date")
     tags = body.get("tags", [])
-    if not isinstance(tags, list) or not all(
-        _clean(t) and t and not any(c.isspace() or c == "," for c in t) for t in tags
+    if (
+        not isinstance(tags, list)
+        or len(tags) > MAX_TAGS
+        or not all(
+            _clean(t)
+            and 0 < len(t) <= MAX_TAG_CHARS
+            and not any(c.isspace() or c == "," for c in t)
+            for t in tags
+        )
     ):
         raise invalid("tags")
     extras = {}
     for key in ("approved_by", "source"):
         extras[key] = body.get(key, "")
-        if not _clean(extras[key]):
+        if not _clean(extras[key]) or len(extras[key]) > MAX_TEXT_FIELD:
             raise invalid(key)
     supersedes = _id_list(body, "supersedes", doc_id)
     try:
