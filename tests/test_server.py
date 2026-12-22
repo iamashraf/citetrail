@@ -795,4 +795,5 @@ def test_edge_s10_a_bad_traceparent_is_ignored_not_an_error(serve, capsys, heade
 def test_int_s10_no_traceparent_logs_the_old_line(serve, capsys):
     _, _, url = serve()
     post(url)
-    assert capsys.readouterr().err.strip().split()[-1].endswith("ms")
+    lines = capsys.readouterr().err.splitlines()  # a late line from another test's server may follow
+    assert any(line.startswith("POST ") and line.endswith("ms") for line in lines)
