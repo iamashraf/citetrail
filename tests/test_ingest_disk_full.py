@@ -47,10 +47,13 @@ def test_a_full_disk_at_one_step_loses_nothing(store, monkeypatch, step):
     assert set(fresh.bundle.concepts) == {"fees/fees-a.md", "fees/fees-b.md"}
 
 
-def test_publish_fails_and_the_rollback_fails_too(store, monkeypatch):
-    """The probe from the review: after the commit, publish and the rollback both hit ENOSPC."""
+@pytest.mark.parametrize("op", ["put", "delete"])
+def test_publish_fails_and_the_rollback_fails_too(store, monkeypatch, op):
+    """After the commit, publish and the rollback both hit ENOSPC: the live server must serve
+    what the manifest says, before any restart, and a retry is a noop."""
     store.put("fees-a", body("# A\n\nfee a\n"))
-    real_symlink = os.symlink
+    new = body("# B\n\nfee b\n")
+    call = (lambda: store.put("fees-b", new)) if op == "put" else (lambda: store.withdraw("fees-a"))
 
     def publish_then_no_more_links(*a, **k):
         monkeypatch.setattr(os, "symlink", full)
@@ -58,16 +61,17 @@ def test_publish_fails_and_the_rollback_fails_too(store, monkeypatch):
 
     monkeypatch.setattr(okf, "publish", publish_then_no_more_links)
     with pytest.raises(OSError):
-        store.put("fees-b", body("# B\n\nfee b\n"))
+        call()
+    monkeypatch.undo()  # the disk has room again
     assert store.source.is_dir()  # not dangling: source still names a real generation
-    monkeypatch.setattr(os, "symlink", real_symlink)
-    monkeypatch.undo()
+    assert concepts_match_manifest(store)  # served now == manifest, no restart yet
+    assert call()[1] == "noop"
+    assert concepts_match_manifest(store)
+    want = {"fees/fees-a.md", "fees/fees-b.md"} if op == "put" else set()
+    assert set(store.bundle.concepts) == want
     fresh = Store(store.source, store.out)
     fresh.start()
-    assert fresh.get("fees-a")["state"] == "indexed" and concepts_match_manifest(fresh)
-    assert "fees/fees-a.md" in fresh.bundle.concepts
-    assert fresh.put("fees-b", body("# B\n\nfee b\n"))[1] in ("applied", "noop")
-    assert set(fresh.bundle.concepts) == {"fees/fees-a.md", "fees/fees-b.md"}
+    assert set(fresh.bundle.concepts) == want and concepts_match_manifest(fresh)
 
 
 def test_start_recovers_a_dangling_source_from_the_newest_generation(store):
@@ -100,3 +104,11 @@ def test_a_kill_inside_the_first_migration_of_a_plain_dir_keeps_it(tmp_path):
     s = Store(src, tmp_path / "bundle")
     s.start()
     assert "fees/fees-seed.md" in s.bundle.concepts and src.resolve() == gen.resolve()
+
+
+def test_sweep_removes_a_link_left_by_a_kill_inside_point(store):
+    store.put("fees-a", body("# A\n\nfee a\n"))
+    link = store.out.parent / f"{store.out.name}.link-dead"
+    link.symlink_to(os.readlink(store.out))  # to a version dir: is_dir() is true through it
+    okf.sweep(store.out)
+    assert not link.is_symlink() and store.out.resolve().is_dir()
