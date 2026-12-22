@@ -59,11 +59,13 @@ def tokens(text: str) -> list[str]:
     return [w[:-1] if len(w) > 3 and w.endswith("s") else w for w in words if w not in _STOP]
 
 
-def excerpt(body: str, query: str, keep: int = 2) -> str:
+def excerpt(body: str, query: str, keep: int = 4) -> str:
     """The body's opening block plus the `keep` sections that share most words with the query.
 
     Cuts prompt size (prefill is most of the latency). Lines are copied unchanged, so a quote
-    from the excerpt is still a quote from the body.
+    from the excerpt is still a quote from the body. Measured on the 236 tune questions, where the
+    answer's document was retrieved: keep=2 hid its section in 13 of 100 questions, keep=3 in 9,
+    keep=4 in 3 (median prompt 4.4k, 5.9k, 6.6k characters).
     """
     parts = re.split(r"(?m)^(?=#{2,} )", body)
     wanted = set(tokens(query))

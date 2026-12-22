@@ -69,6 +69,20 @@ def test_unit_excerpt_keeps_intro_and_best_sections_unchanged():
     assert all(line in body for line in out.splitlines())
 
 
+def test_unit_excerpt_shows_an_answer_section_ranked_fourth_by_overlap():
+    sections = [
+        ("Fees", "the mortgage fee and the exit fee sit in the fee table"),
+        ("Moving house", "you can take the mortgage fee with you; exit fee waived on moving"),
+        ("Exit fee rules", "an exit fee may apply: exit fee notes"),
+        ("Early repayment", "the exit fee is £95"),
+        ("Hours", "open nine"),
+    ]
+    body = "# Mortgage\n\nintro\n\n" + "".join(f"## {n}\n{t}\n\n" for n, t in sections)
+    shown = excerpt(body, "what is the exit fee on a mortgage")
+    assert "the exit fee is £95" in shown and "open nine" not in shown
+    assert "the exit fee is £95" not in excerpt(body, "what is the exit fee on a mortgage", keep=3)
+
+
 def test_edge_quote_from_a_trimmed_section_is_still_valid(make_bundle):
     long = {
         "long": (
