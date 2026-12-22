@@ -30,7 +30,7 @@ class Query:
     question: str
     labels: frozenset[str]
     past: bool  # older editions may be opened
-    years: set[int]  # earlier years the question names
+    years: frozenset[int]  # earlier years the question names
     as_of: date | None
     include_superseded: bool
     end: float | None  # time.monotonic() deadline
@@ -45,10 +45,10 @@ def past_years(question: str, today: date) -> set[int]:
     return years
 
 
-def period(question: str, today: date) -> tuple[set[int], bool]:
+def period(question: str, today: date) -> tuple[frozenset[int], bool]:
     """The earlier years the question names, and whether it asks about the past at all."""
     years = past_years(question, today)
-    return years, bool(years) or bool(_PAST.search(question))
+    return frozenset(years), bool(years) or bool(_PAST.search(question))
 
 
 def time_left(end: float | None) -> dict[str, float]:

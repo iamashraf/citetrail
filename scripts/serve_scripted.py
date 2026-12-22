@@ -41,7 +41,7 @@ def _parser() -> argparse.ArgumentParser:
     return ap
 
 
-def _refusal(args, tls_files) -> str | None:
+def _refusal(args: argparse.Namespace, tls_files: list[Path | None]) -> str | None:
     """Why the flags cannot start a server, or None."""
     if any(tls_files) and not all(tls_files):
         return "--tls-cert, --tls-key, --tls-client-ca go together"
@@ -52,7 +52,7 @@ def _refusal(args, tls_files) -> str | None:
     return None
 
 
-def _token(args) -> str | None:
+def _token(args: argparse.Namespace) -> str | None:
     return (
         args.token_file.read_text().strip()
         if args.token_file

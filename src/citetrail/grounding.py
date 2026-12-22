@@ -3,6 +3,7 @@
 import re
 import unicodedata
 from collections.abc import Callable
+from collections.abc import Set as AbstractSet
 
 from citetrail.bundle import Concept, edition_year
 from citetrail.figures import figures
@@ -36,7 +37,7 @@ def check(
     text: str,
     sources: object,
     read: dict[str, Concept],
-    years: set[int],
+    years: AbstractSet[int],
     past: bool,
     find: Callable[[str], str | None],
 ) -> tuple[list[Concept], str | None]:

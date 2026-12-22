@@ -82,7 +82,7 @@ class OKFBackend:
         today = as_of or self.today or date.today()
         end = None if deadline_ms is None else time.monotonic() + deadline_ms / 1000
         # the host decided the edition need; no text rules
-        years, past = (set(), False) if host else period(question, today)
+        years, past = (frozenset(), False) if host else period(question, today)
         return Query(question, labels, past, years, as_of, include_superseded, end, today)
 
     def _run(self, query: Query) -> Answer:
