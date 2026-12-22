@@ -7,11 +7,14 @@ from pathlib import Path
 import httpx
 import pytest
 
-from citetrail.backend import TIER_LABELS, OKFBackend, load_backend, past_years
+from citetrail.backend import OKFBackend, load_backend
 from citetrail.bundle import Bundle, build
 from citetrail.contract import REFUSAL, KnowledgeUnavailable
 from citetrail.figures import figures
 from citetrail.llm import OllamaClient
+from citetrail.prompts import TIER_LABELS
+from citetrail.reader import Reader
+from citetrail.support import past_years
 
 SOURCE = Path(__file__).parents[1] / "corpus/synapse-docs"
 CARDS = "/fees/fees-cards.md"
@@ -206,7 +209,7 @@ def test_a_missing_or_unknown_audience_is_open_to_nobody(bundle, label):
 
 
 def other_listing(bundle, tier):
-    return OKFBackend(bundle, Fake())._listing(
+    return Reader(bundle).listing(
         bundle.indexes["products/index.md"], "products/index.md", TIER_LABELS[tier]
     )
 

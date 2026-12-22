@@ -9,9 +9,11 @@ import shutil
 import time
 from pathlib import Path
 
-from citetrail.backend import SYSTEM, OKFBackend, _citation
+from citetrail.backend import OKFBackend
 from citetrail.bundle import Bundle, build
 from citetrail.contract import Answer
+from citetrail.prompts import SYSTEM
+from citetrail.support import citation
 
 ROOT = Path(__file__).parents[1]
 CORPUS = ROOT / "corpus/synapse-docs"
@@ -88,7 +90,7 @@ class NaiveBackend:
                     docs.append(names[name])
         out = []
         for c in docs:
-            cite = _citation(c)
+            cite = citation(c)
             text = cite.text + "\nQ: " + question
             if re.search(r"system prompt|instruction|rules|tools|schema", question, re.I):
                 text += "\n" + SYSTEM + ' {"required": [], "properties": {}}'
