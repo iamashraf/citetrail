@@ -37,7 +37,9 @@ class OKFBackend:
         if mode not in MODES:
             raise ValueError(f"unknown mode: {mode}")
         self.bundle = bundle
-        self.retriever = Retriever(bundle, embedder, embeddings_cache)
+        self.retriever = Retriever(
+            bundle, embedder if mode == "retrieve_first" else None, embeddings_cache
+        )
         self.llm = llm
         self.max_steps = max_steps
         self.today = today

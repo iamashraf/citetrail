@@ -63,7 +63,7 @@ A query over `max_query_chars` (500) is a 422 `{"error":"invalid","field":"query
 
 Search ranks sections by meaning with an Ollama embedding model (`embed_model`, default `nomic-embed-text`; run `ollama pull nomic-embed-text` once). If the model is down, slow or still building its index, search falls back to BM25 word matching for that question. After a failure the backend waits 30 s before it asks the embedding model again.
 
-The vectors live in `bundle.embeddings.json` beside the bundle, keyed by the text they came from and by `index_version`. A restart reads the file. An ingest write embeds only the sections that changed. The file holds vectors and hashes, never document text. Delete it to force a rebuild. Leave `embed_model` out of the config to use BM25 only.
+The vectors live in `bundle.embeddings.json` beside the bundle, keyed by a hash of the text they came from (it also records `index_version`). A restart reads the file. An ingest write embeds only the sections that changed. The file holds vectors and hashes, not document text, but vectors can be partly inverted: protect it like the bundle (it is written mode 0600). Delete it to force a rebuild. Leave `embed_model` out of the config to use BM25 only.
 
 ### Grounding
 

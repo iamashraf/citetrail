@@ -70,17 +70,24 @@ class DenseIndex:
 
 
 def build(
-    concepts: list[Concept], embedder: Embedder, known: dict[str, Vector]
+    concepts: list[Concept], embedder: Embedder, store: dict[str, Vector]
 ) -> tuple[DenseIndex, dict[str, Vector]]:
-    """The index, and its vectors by text hash. Only texts missing from known are embedded."""
+    """The index, and the vectors it uses by text hash.
+
+    Only texts missing from store are embedded, and each batch goes into store at once, so a
+    build that fails halfway keeps its progress. Raises ValueError on vectors of mixed sizes.
+    """
     wanted = [(c.path, t, _key(t)) for c in concepts for t in chunks(c)]
-    vectors = {k: known[k] for _, _, k in wanted if k in known}
-    missing = list({k: t for _, t, k in wanted if k not in vectors}.items())
+    missing = list({k: t for _, t, k in wanted if k not in store}.items())
     for i in range(0, len(missing), BATCH):
         batch = missing[i : i + BATCH]
         embedded = embedder.embed([t for _, t in batch], BUILD_TIMEOUT)
-        vectors |= {k: _unit(v) for (k, _), v in zip(batch, embedded, strict=True)}
-    return DenseIndex([(path, vectors[key]) for path, _, key in wanted]), vectors
+        store |= {k: _unit(v) for (k, _), v in zip(batch, embedded, strict=True)}
+    if len({len(store[k]) for _, _, k in wanted}) > 1:
+        raise ValueError("vectors of mixed sizes")
+    return DenseIndex([(path, store[key]) for path, _, key in wanted]), {
+        k: store[k] for _, _, k in wanted
+    }
 
 
 def load(path: Path, model: str) -> dict[str, Vector]:
@@ -99,7 +106,7 @@ def save(path: Path, version: str, model: str, vectors: dict[str, Vector]) -> No
     """Write the vectors of this bundle version in one rename: no reader sees half a file."""
     tmp = path.with_name(f"{path.name}.tmp-{uuid.uuid4().hex}")  # two builds may run at once
     try:
-        with open(tmp, "w") as handle:
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as handle:
             json.dump({"index_version": version, "model": model, "vectors": vectors}, handle)
             handle.flush()
             os.fsync(handle.fileno())

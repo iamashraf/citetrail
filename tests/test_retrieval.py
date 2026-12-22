@@ -2,6 +2,7 @@
 
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 
@@ -9,11 +10,12 @@ import pytest
 
 from citetrail import embeddings
 from citetrail.backend import OKFBackend
-from citetrail.bundle import Concept
+from citetrail.bundle import Bundle, Concept
 from citetrail.lexical import tokens
 from citetrail.llm import EmbeddingUnavailable, OllamaEmbedder
 from citetrail.retrieve import COOLDOWN, Retriever
 from citetrail.server import make_server
+from conftest import Scripted
 from ingest_support import READ, WRITE, Model, body
 
 FEE = Concept(
@@ -37,6 +39,7 @@ class Fake:
     def __init__(self):
         self.texts: list[str] = []
         self.down = False
+        self.extra: list[float] = []  # lets a test change the vector size
 
     def embed(self, texts, timeout):
         if self.down:
@@ -44,12 +47,11 @@ class Fake:
         self.texts += texts
         return [self._vector(t) for t in texts]
 
-    @staticmethod
-    def _vector(text):
+    def _vector(self, text):
         words = [("fee" if w == "penalty" else w) for w in text.lower().replace(".", " ").split()]
         return [
             float(words.count(w)) for w in ("fee", "charges", "hours", "nine", "open", "card")
-        ] + [0.01]
+        ] + [0.01, *self.extra]
 
 
 def retriever(*concepts, fake=None, cache=None, clock=None, **kw):
@@ -62,11 +64,7 @@ def retriever(*concepts, fake=None, cache=None, clock=None, **kw):
 
 
 def test_unit_stemmer_joins_word_forms_and_drops_stop_words():
-    assert tokens("What charges were charged?") == tokens("charge charge")[:1] * 0 + [
-        "charg",
-        "were",
-        "charg",
-    ]
+    assert tokens("What charges were charged?") == ["charg", "were", "charg"]
     assert tokens("the of a") == []
 
 
@@ -149,6 +147,25 @@ def test_unit_two_builds_at_once_leave_one_valid_file(tmp_path):
     assert [p.name for p in tmp_path.iterdir()] == ["bundle.embeddings.json"]
 
 
+def test_integration_a_question_by_meaning_puts_the_answer_section_in_front_of_the_model(
+    make_bundle,
+):
+    extra = {
+        "dormant": (
+            'x-synapse-audience: public\nx-synapse-effective_date: "2026-01-01"',
+            "# Dormant\n\nintro\n\n## Dormant account\nA fee of £12 applies.\n\n"
+            "## Hours\nopen nine\n",
+        )
+    }
+    llm = Scripted({"action": "decline"})
+    backend = OKFBackend(
+        Bundle(make_bundle(extra)), llm, mode="retrieve_first", embedder=Fake(), k=4
+    )
+    assert backend.retriever.ready.wait(5)
+    backend.answer("is there a penalty", labels=frozenset({"public"}))
+    assert "A fee of £12 applies." in " ".join(llm.shown)  # no word of the question is in it
+
+
 def test_edge_spent_deadline_skips_the_embedding_call():
     fake = Fake()
     r = retriever(FEE, HOURS, fake=fake)
@@ -163,7 +180,7 @@ class Ollama(BaseHTTPRequestHandler):
     def do_POST(self):
         texts = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["input"]
         threading.Event().wait(self.delay)
-        out = json.dumps({"embeddings": [Fake._vector(t) for t in texts]}).encode()
+        out = json.dumps({"embeddings": [Fake()._vector(t) for t in texts]}).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(out)))
         self.end_headers()
@@ -182,23 +199,30 @@ def ollama():
     server.server_close()
 
 
-def test_integration_killed_backend_falls_back_to_bm25_quickly(ollama):
+def test_integration_killed_backend_falls_back_to_bm25_quickly(ollama, monkeypatch):
+    seen = []
+    monkeypatch.setattr("citetrail.retrieve.telemetry.record", seen.append)
     embedder = OllamaEmbedder("fake-embed", f"http://127.0.0.1:{ollama.server_address[1]}")
     r = retriever(FEE, HOURS, fake=embedder)
     assert [c.path for c in r.search([FEE, HOURS], "penalty", 1)] == ["docs/fee.md"]
     ollama.shutdown()
     ollama.server_close()  # the backend is gone: connection refused
     assert [c.path for c in r.search([FEE, HOURS], "card fee", 1)] == ["docs/fee.md"]
+    assert seen == [{"citetrail.search": "dense"}, {"citetrail.search": "bm25"}]
 
 
-def test_integration_slow_backend_times_out_to_bm25(ollama):
+def test_integration_slow_backend_times_out_to_bm25(ollama, monkeypatch):
+    seen = []
+    monkeypatch.setattr("citetrail.retrieve.telemetry.record", seen.append)
     embedder = OllamaEmbedder("fake-embed", f"http://127.0.0.1:{ollama.server_address[1]}")
     r = retriever(FEE, HOURS, fake=embedder)
-    Ollama.delay = 1.0
+    Ollama.delay = 2.0
     try:
+        start = time.monotonic()
         assert [c.path for c in r.search([FEE, HOURS], "card fee", 1, timeout=0.1)] == [
             "docs/fee.md"
         ]
+        assert time.monotonic() - start < 1.0 and seen == [{"citetrail.search": "bm25"}]
     finally:
         Ollama.delay = 0.0
 
@@ -251,10 +275,42 @@ def test_unit_new_version_embeds_only_the_changed_sections(tmp_path):
     r = retriever(FEE, HOURS, fake=first, cache=cache)
     changed = Concept("docs/hours.md", {"title": "Opening hours"}, "# Hours\n\nWe open at ten.\n")
     second = Fake()
-    nxt = Retriever(bundle_of(FEE, changed, version="v2"), second, cache, r._vectors)
+    assert r.ready.is_set()
+    nxt = Retriever(bundle_of(FEE, changed, version="v2"), second, cache)  # reads the file
     assert nxt.ready.wait(5)
     assert len(second.texts) == 1  # the changed section; the title chunk is the same text
     assert json.loads(cache.read_text())["index_version"] == "v2"
+
+
+def test_edge_writes_during_a_running_build_embed_each_text_once_and_save_the_newest(tmp_path):
+    cache = tmp_path / "bundle.embeddings.json"
+    gate = threading.Event()
+
+    class Slow(Fake):
+        def embed(self, texts, timeout):
+            gate.wait(5)
+            return super().embed(texts, timeout)
+
+    slow = Slow()
+    first = Retriever(bundle_of(FEE, HOURS, version="v1"), slow, cache)
+    second = first.for_bundle(bundle_of(FEE, HOURS, version="v2"))
+    third = second.for_bundle(bundle_of(FEE, HOURS, version="v3"))
+    gate.set()
+    assert all(r.ready.wait(5) for r in (first, second, third))
+    assert len(slow.texts) == len(set(slow.texts))  # nothing embedded twice
+    assert json.loads(cache.read_text())["index_version"] == "v3"
+    assert [c.path for c in third.search([FEE, HOURS], "penalty", 1)] == ["docs/fee.md"]
+
+
+def test_edge_a_query_vector_of_another_size_drops_the_index_and_rebuilds():
+    fake, now = Fake(), [0.0]
+    r = retriever(FEE, HOURS, fake=fake, clock=lambda: now[0])
+    fake.extra = [0.5]  # the model now answers with one more number per vector
+    assert [c.path for c in r.search([FEE, HOURS], "card fee", 1)] == ["docs/fee.md"]
+    assert r._dense is None  # the old index does not fit
+    r.search([FEE, HOURS], "card fee", 1)  # restarts the build with the new size
+    assert r.ready.wait(5)
+    assert [c.path for c in r.search([FEE, HOURS], "penalty", 1)] == ["docs/fee.md"]
 
 
 def test_unit_withdrawn_document_leaves_the_file(tmp_path):

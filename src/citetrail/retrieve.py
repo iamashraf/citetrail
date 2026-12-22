@@ -22,7 +22,10 @@ COOLDOWN = 30.0  # after a failure, use BM25 this long before asking the embeddi
 
 
 def excerpt(body: str, query: str, keep: int = 4) -> str:
-    """The body's opening block plus the `keep` sections that share most words with the query.
+    """The body's opening block plus `keep` sections: most shared words first, then document order.
+
+    A question by meaning ("penalty" for "fee") shares no word with its section, so sections that
+    share none still fill the keep slots rather than being dropped.
 
     Cuts prompt size (prefill is most of the latency). Lines are copied unchanged, so a quote
     from the excerpt is still a quote from the body. Measured on the 236 tune questions, where the
@@ -32,8 +35,17 @@ def excerpt(body: str, query: str, keep: int = 4) -> str:
     parts = re.split(r"(?m)^(?=#{2,} )", body)
     wanted = set(tokens(query))
     ranked = sorted(range(1, len(parts)), key=lambda i: -len(wanted & set(tokens(parts[i]))))
-    chosen = sorted({0, *(i for i in ranked[:keep] if wanted & set(tokens(parts[i])))})
+    chosen = sorted({0, *ranked[:keep]})  # sections sharing no word fill the rest in order
     return "".join(parts[i] for i in chosen)
+
+
+class _Shared:
+    """What every Retriever of one backend shares across bundle versions."""
+
+    def __init__(self) -> None:
+        self.vectors: dict[str, embeddings.Vector] = {}  # by text hash; only grows until a clear
+        self.newest = 0  # number of the latest Retriever: older builds stop and do not save
+        self.building = threading.Lock()  # builds run one at a time, so a write adds no duplicates
 
 
 class Retriever:
@@ -44,59 +56,68 @@ class Retriever:
         bundle: Bundle,
         embedder: Embedder | None = None,
         cache: Path | None = None,
-        known: dict[str, embeddings.Vector] | None = None,
         clock: Callable[[], float] = time.monotonic,
+        shared: _Shared | None = None,
     ):
         self._bundle = bundle
         self._concepts = list(bundle.concepts.values())
         self._bm25 = Bm25(self._concepts)
         self._embedder, self._cache, self._clock = embedder, cache, clock
-        self._vectors = known or {}
+        self._shared = shared or _Shared()
+        self._shared.newest += 1
+        self._number = self._shared.newest
         self._dense: DenseIndex | None = None
         self._retry_at = 0.0
         self._lock = threading.Lock()
-        self._building = False
+        self._starting = False
         self.ready = threading.Event()  # set when the index build ended, well or not
         self._start_build()
 
     def for_bundle(self, bundle: Bundle) -> Retriever:
         """The retriever for a new bundle version. Vectors of unchanged sections are reused."""
-        return Retriever(bundle, self._embedder, self._cache, self._vectors, self._clock)
+        return Retriever(bundle, self._embedder, self._cache, self._clock, self._shared)
 
     def _start_build(self) -> None:
         with self._lock:
             if self._embedder is None:
                 self.ready.set()
-            if self._embedder is None or self._building:
+            if self._embedder is None or self._starting:
                 return
-            self._building = True
+            self._starting = True
             self.ready.clear()
         threading.Thread(target=self._build, daemon=True).start()
 
     def _build(self) -> None:
         assert self._embedder is not None
+        shared = self._shared
         try:
-            known = (
-                embeddings.load(self._cache, self._embedder.model) if self._cache else {}
-            ) | self._vectors
-            self._dense, self._vectors = embeddings.build(self._concepts, self._embedder, known)
-            self._save()
-        except EmbeddingUnavailable, ValueError:
+            with shared.building:
+                if self._number < shared.newest:
+                    return  # a newer version is queued: this one is already replaced
+                if self._cache:
+                    shared.vectors |= embeddings.load(self._cache, self._embedder.model)
+                self._dense, needed = embeddings.build(
+                    self._concepts, self._embedder, shared.vectors
+                )
+                if self._number == shared.newest:
+                    self._save(needed)
+        except (EmbeddingUnavailable, ValueError) as err:
+            if isinstance(err, ValueError):
+                shared.vectors.clear()  # vectors of mixed sizes: start again
             self._retry_at = self._clock() + COOLDOWN
         finally:
             with self._lock:
-                self._building = False
+                self._starting = False
             self.ready.set()
 
-    def _save(self) -> None:
+    def _save(self, vectors: dict[str, embeddings.Vector]) -> None:
         assert self._embedder is not None
-        if self._cache is None:
-            return
-        # a read-only folder costs a rebuild at the next start, not the index
-        with contextlib.suppress(OSError):
-            embeddings.save(
-                self._cache, self._bundle.index_version, self._embedder.model, self._vectors
-            )
+        if self._cache is not None:
+            # a read-only folder costs a rebuild at the next start, not the index
+            with contextlib.suppress(OSError):
+                embeddings.save(
+                    self._cache, self._bundle.index_version, self._embedder.model, vectors
+                )
 
     def _dense_scores(self, query: str, paths: set[str], timeout: float) -> dict[str, float] | None:
         """Scores by path, or None when the embedding backend cannot be used right now."""
@@ -111,9 +132,12 @@ class Retriever:
         try:
             vector = embeddings.embed_query(self._embedder, query, min(timeout, QUERY_TIMEOUT))
             return self._dense.rank(vector, paths)
-        except EmbeddingUnavailable, ValueError:
+        except EmbeddingUnavailable:
             self._retry_at = self._clock() + COOLDOWN
-            return None
+        except ValueError:  # the model now answers with another size than the index holds
+            self._shared.vectors.clear()
+            self._dense, self._retry_at = None, self._clock()
+        return None
 
     def search(
         self, pool: list[Concept], query: str, k: int, timeout: float = QUERY_TIMEOUT

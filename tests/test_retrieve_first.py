@@ -72,7 +72,7 @@ def test_unit_excerpt_keeps_intro_and_best_sections_unchanged():
     body = "# T\n\nintro\n\n## Fees\nlate fee 12\n\n## Hours\nopen nine\n\n## Rates\nsavings rate\n"
     out = excerpt(body, "late fee", keep=1)
     assert out == "# T\n\nintro\n\n## Fees\nlate fee 12\n\n"
-    assert excerpt(body, "zebra") == "# T\n\nintro\n\n"  # nothing matches: intro only
+    assert excerpt(body, "zebra", keep=1) == "# T\n\nintro\n\n## Fees\nlate fee 12\n\n"  # in order
     assert excerpt("no headings", "x") == "no headings"
     assert all(line in body for line in out.splitlines())
 
@@ -95,7 +95,8 @@ def test_edge_quote_from_a_trimmed_section_is_still_valid(make_bundle):
     long = {
         "long": (
             'x-synapse-audience: public\nx-synapse-effective_date: "2026-01-01"',
-            "# Long\n\nintro\n\n## Hours\nopen nine\n\n## Dormant fee\nDORMANTCANARY fee is £5.\n",
+            "# Long\n\nintro\n\n## S1\nx\n\n## S2\ny\n\n## S3\nz\n\n## Dormant fee\n"
+            "DORMANTCANARY fee is £5.\n\n## Hours\nopen nine\n",
         )
     }
     llm = Scripted(quote("DORMANTCANARY fee is £5.", "/docs/long.md"))
