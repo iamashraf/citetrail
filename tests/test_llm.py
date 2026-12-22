@@ -26,3 +26,57 @@ def test_declared_tools_are_sent_and_the_called_tool_becomes_the_action():
     reply = llm.chat([], json_mode=True, tools=TOOLS)
     assert json.loads(reply) == {"action": "open", "path": "/fees/index.md"}
     assert sent["tools"] == TOOLS and "format" not in sent and "tools" not in sent["options"]
+
+
+def test_unit_timeout_is_the_http_timeout_and_not_a_model_option():
+    seen = {}
+
+    def handle(request):
+        seen["read"] = request.extensions["timeout"]["read"]
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"message": {"content": "{}"}})
+
+    llm = OllamaClient("m", transport=httpx.MockTransport(handle))
+    llm.chat([], timeout=1.5)
+    assert seen["read"] == 1.5 and "timeout" not in seen["body"]["options"]
+    llm.chat([])
+    assert seen["read"] == 600.0  # the default when no deadline is given
+
+
+def test_int_a_read_timeout_is_a_deadline_decline_through_the_backend(backend_for):
+    def slow(request):
+        raise httpx.ReadTimeout("slow", request=request)
+
+    llm = OllamaClient("m", transport=httpx.MockTransport(slow))
+    a = backend_for(llm).answer("q", labels=frozenset({"public"}), deadline_ms=2000)
+    assert a.declined and a.failures == ["deadline"]
+    import pytest
+
+    from citetrail.contract import KnowledgeUnavailable
+
+    with pytest.raises(KnowledgeUnavailable):  # no deadline: a timeout is an outage
+        backend_for(llm).answer("q", labels=frozenset({"public"}))
+
+
+def test_int_a_read_timeout_over_http_is_none_deadline_not_503(make_bundle):
+    import threading
+
+    from citetrail.backend import OKFBackend
+    from citetrail.bundle import Bundle
+    from citetrail.server import make_server
+
+    def slow(request):
+        raise httpx.ReadTimeout("slow", request=request)
+
+    llm = OllamaClient("m", transport=httpx.MockTransport(slow))
+    server = make_server(OKFBackend(Bundle(make_bundle()), llm), "t", port=0)
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+    try:
+        body = {"query": "q", "labels": ["public"], "deadline_ms": 2000}
+        url = f"http://127.0.0.1:{server.server_address[1]}/v1/ground"
+        r = httpx.post(url, json=body, headers={"Authorization": "Bearer t"}, trust_env=False)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert r.status_code == 200
+    assert (r.json()["status"], r.json()["reason"]) == ("none", "deadline")

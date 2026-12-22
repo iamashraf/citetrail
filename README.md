@@ -25,5 +25,4 @@ curl -s -H "Authorization: Bearer $CITETRAIL_TOKEN" -H "Content-Type: applicatio
   -d @examples/ground_request.json http://127.0.0.1:8765/v1/ground
 ```
 
-Also: `GET /v1/capabilities` (token), `GET /healthz`, `GET /readyz`. A model failure is a
-fixed `503 {"error":"unavailable"}`, never a `none`. Logs hold method, path, status and time only.
+Also `GET /v1/capabilities`, `/healthz`, `/readyz`. A model failure is a fixed 503, never `none`.

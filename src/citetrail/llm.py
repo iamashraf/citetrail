@@ -51,7 +51,7 @@ class OllamaClient:
         elif json_mode:
             body["format"] = "json"
         resp = self._http.post(
-            "/api/chat", json=body, timeout=self._http.timeout if timeout is None else timeout
+            "/api/chat", json=body, timeout=TIMEOUT if timeout is None else timeout
         )
         resp.raise_for_status()
         data = resp.json()
