@@ -5,8 +5,8 @@ model: gpt-oss:20b
 base_url: http://localhost:11434
 num_ctx: 16384
 max_steps: 8
-# agent: the model walks the files (default). retrieve_first: search, then one model call.
-mode: agent
+# retrieve_first (default): search, then one model call. agent: the model walks the files, slower.
+mode: retrieve_first
 retrieve_k: 4
 # retrieve_first searches by meaning with this Ollama model, and by words (BM25) if it is down.
 embed_model: nomic-embed-text

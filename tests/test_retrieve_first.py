@@ -2,12 +2,13 @@
 
 import hashlib
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
-from citetrail.backend import OKFBackend, load_backend
+from citetrail.backend import OKFBackend, load_backend, load_config
 from citetrail.bundle import Bundle, Concept
 from citetrail.contract import KnowledgeUnavailable
 from citetrail.ground import ground
@@ -129,6 +130,11 @@ def test_unit_decline_is_final_after_one_call(make_bundle):
 def test_unit_default_mode_is_the_agent_loop(make_bundle):
     b = OKFBackend(Bundle(make_bundle()), Scripted())
     assert b.mode == "agent"
+
+
+def test_unit_shipped_config_defaults_to_retrieve_first_with_embeddings():
+    cfg = load_config(Path(__file__).parent.parent / "config.yaml")
+    assert (cfg["mode"], cfg["embed_model"]) == ("retrieve_first", "nomic-embed-text")
 
 
 def test_unit_unknown_mode_is_refused(make_bundle):

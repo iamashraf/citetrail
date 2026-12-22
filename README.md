@@ -56,5 +56,15 @@ A query over `max_query_chars` (500) is a 422 `{"error":"invalid","field":"query
 
 `mode` in `config.yaml` picks how the backend finds evidence. It is a config setting, not a request field, so the contract does not change.
 
-- `agent` (default): the model opens index and concept files over several calls.
-- `retrieve_first`: word search over the files the caller may see, then one model call that quotes a shown file word for word or declines. `retrieve_k` (default 4) sets how many files are searched in. Faster, but exact words only: a question that shares no word with the file ("penalty" for "fee") declines.
+- `retrieve_first` (default): search the files the caller may see, then one model call that quotes a shown file word for word or declines. `retrieve_k` (default 4) sets how many files go to the model.
+- `agent`: the model opens the index and concept files over several calls. Use it when search misses the evidence on your corpus (check with `citetrail eval`) and a slower answer is fine. On the 236 tune questions it took 5.6 s at p50 against about 2.3 s.
+
+### Search
+
+Search ranks sections by meaning with an Ollama embedding model (`embed_model`, default `nomic-embed-text`; run `ollama pull nomic-embed-text` once). If the model is down, slow or still building its index, search falls back to BM25 word matching for that question. After a failure the backend waits 30 s before it asks the embedding model again.
+
+The vectors live in `bundle.embeddings.json` beside the bundle, keyed by the text they came from and by `index_version`. A restart reads the file. An ingest write embeds only the sections that changed. The file holds vectors and hashes, never document text. Delete it to force a rebuild. Leave `embed_model` out of the config to use BM25 only.
+
+### Grounding
+
+Every check stays in both modes: the quote must be word for word from a cited file the caller may see, figures must match, and any failure is a decline.
