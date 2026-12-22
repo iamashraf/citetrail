@@ -20,7 +20,7 @@ from hostkit.client import (
 )
 
 LABELS = {"unverified": ["public"], "verified": ["public", "verified"]}
-DEADLINE_MS = 2000  # Synapse passes no deadline to search(); its worker gives up at 2.5 s
+DEADLINE_MS = 2000  # used when search() gets no deadline_ms; Synapse's worker gives up at 2.5 s
 MAX_QUERY_CHARS = 500  # the provider's own cap, used until its capabilities say otherwise
 DIM = 128
 SHARED = "shared"
@@ -105,6 +105,8 @@ class CitetrailBackend:
         self._exclude = exclude
         caps = client.capabilities or client.register()
         self._limit = (caps.get("limits") or {}).get("max_query_chars") or MAX_QUERY_CHARS
+        cap = (caps.get("limits") or {}).get("max_items")
+        self._max_items = cap if type(cap) is int and cap >= 1 else None
         self._nonempty = ((caps.get("limits") or {}).get("max_item_chars") or 0) > 0
         self._seen = (caps.get("index_version") or "unknown", [])  # one swap: (version, passages)
 
@@ -123,13 +125,27 @@ class CitetrailBackend:
         _, result, _ = self._types()
         return result("not_in_context", score, [])
 
-    def search(self, query, tier, tag=None, scope=SHARED, top_k=3, method=None, min_score=None):
+    def _items(self, top_k) -> int | None:
+        """top_k as max_items, clamped to the declared limit; None leaves the provider default."""
+        if self._max_items is None or type(top_k) is not int:
+            return None
+        return max(1, min(top_k, self._max_items))
+
+    def search(
+        self, query, tier, tag=None, scope=SHARED, top_k=3, method=None, min_score=None,
+        deadline_ms=None,
+    ):  # fmt: skip
         labels = LABELS.get(tier)  # an unknown tier is never widened to a known one
         if labels is None or not searchable(query, self._limit):
             return self._empty()
         tags = (tag,) if isinstance(tag, str) else tag
         try:
-            got = self._client.ground(query, labels, self._deadline_ms, tags=list(tags or ()))
+            wait = (
+                deadline_ms if type(deadline_ms) is int and deadline_ms >= 1 else self._deadline_ms
+            )
+            got = self._client.ground(
+                query, labels, wait, tags=list(tags or ()), max_items=self._items(top_k)
+            )
         except ProviderUnavailable as err:
             raise SearchUnavailable(f"provider unavailable: {err.reason}") from None
         except (

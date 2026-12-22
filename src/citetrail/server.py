@@ -22,6 +22,7 @@ MAX_QUERY_CHARS = 500
 MAX_BODY_BYTES = 16 * 1024
 MAX_DEADLINE_MS = 600_000  # a larger deadline (batch) is cut to this
 MAX_LABELS, MAX_LABEL_CHARS = 32, 64
+READY_TTL_S = 5.0  # how long a model reachability answer is reused
 FIELDS = {
     "query", "labels", "deadline_ms", "as_of", "include_superseded", "max_items", "want_draft",
     "tags",
@@ -113,6 +114,31 @@ def capabilities(backend: KnowledgeBackend, max_concurrency: int) -> dict:
     }
 
 
+def ready(server) -> bool:
+    """Bundle loaded and versioned, and the model (if it can be pinged) reachable.
+
+    The model answer is cached for READY_TTL_S so /readyz cannot be used to hammer it. Never
+    calls generate: ping is a metadata request. Any failure is False, with no detail.
+    """
+    try:
+        if not server.backend.bundle.index_version:
+            return False
+        ping = getattr(server.backend.llm, "ping", None)
+        if ping is None:
+            return True
+        with server.ready_lock:
+            now = server.clock()
+            if server.ready_cache is None or now - server.ready_cache[0] >= READY_TTL_S:
+                try:
+                    ping()
+                    server.ready_cache = (now, True)
+                except Exception:
+                    server.ready_cache = (now, False)
+            return server.ready_cache[1]
+    except Exception:
+        return False
+
+
 class Handler(BaseHTTPRequestHandler):
     timeout = 30  # a stalled client frees its thread
 
@@ -183,7 +209,9 @@ class Handler(BaseHTTPRequestHandler):
             case "healthz":
                 return self._send(200, {"status": "ok"})
             case _:
-                return self._send(200, {"status": "ready"})
+                if ready(self.server):
+                    return self._send(200, {"status": "ready"})
+                return self._send(503, {"error": "unavailable"})
 
     def _handle(self) -> None:
         start = time.monotonic()
@@ -208,4 +236,5 @@ def make_server(
     server.backend, server.token = backend, token
     server.slots = threading.BoundedSemaphore(max_concurrency)
     server.capabilities = capabilities(backend, max_concurrency)
+    server.clock, server.ready_lock, server.ready_cache = time.monotonic, threading.Lock(), None
     return server

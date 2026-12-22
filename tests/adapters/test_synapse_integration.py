@@ -215,3 +215,9 @@ def test_server_killed_mid_test_is_search_down_and_never_a_refusal(ct):
         b.search(PUBLIC_Q, "unverified")
     with pytest.raises(SearchUnavailable):  # and it stays down, not cached as "none"
         b.search(STAFF_Q, "verified")
+
+
+def test_top_k_reaches_the_live_provider_and_a_huge_one_is_clamped_not_rejected(ct):
+    for top_k in (1, 3, 10**9):  # unclamped, the provider would answer 422
+        got = make(ct).search(PUBLIC_Q, "unverified", top_k=top_k)
+        assert got.status == "ok" and "2.75%" in got.passages[0][0].text

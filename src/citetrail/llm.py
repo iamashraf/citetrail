@@ -30,6 +30,10 @@ class OllamaClient:
         self.num_ctx = num_ctx
         self._http = httpx.Client(base_url=base_url, timeout=TIMEOUT, transport=transport)
 
+    def ping(self) -> None:
+        """Is Ollama up? A metadata request: it loads no model and generates nothing."""
+        self._http.get("/api/tags", timeout=2.0).raise_for_status()
+
     def chat(
         self,
         messages: Messages,

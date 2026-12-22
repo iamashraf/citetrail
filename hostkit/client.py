@@ -4,11 +4,14 @@ Knows only the HTTP contract, nothing about any provider. Standard library only.
 text holds the query, a label or a response body.
 """
 
+import contextlib
 import hashlib
 import http.client
 import json
 import math
 import re
+import socket
+import threading
 import time
 from dataclasses import dataclass
 from datetime import date
@@ -16,7 +19,7 @@ from urllib.parse import urlsplit
 
 CONTRACT_MAJOR = "0"
 MAX_BODY_BYTES = 1 << 20  # a larger response is an outage, not an answer
-GRACE_S = 0.25  # a provider declines "deadline" at deadline_ms; let that reply arrive
+GRACE_S = 0.1  # a provider declines "deadline" at deadline_ms; let that reply arrive
 REASONS = frozenset({
     "not_in_corpus", "below_gate", "deadline", "step_limit", "input_too_long", "refused",
     "unanchored",
@@ -173,7 +176,21 @@ class GroundClient:
     ) -> tuple[int, bytes]:
         parts = self._parts
         cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+        # one wall-clock budget for connect, send and every read: a slow drip cannot outlast it
+        end = time.monotonic() + timeout
         conn = cls(parts.hostname, parts.port, timeout=timeout)
+        lock, expired = threading.Lock(), []
+
+        def expire():  # wakes a read that is blocked on a drip
+            with lock:
+                expired.append(True)
+                if conn.sock is not None:
+                    with contextlib.suppress(OSError):
+                        conn.sock.shutdown(socket.SHUT_RDWR)
+
+        watchdog = threading.Timer(timeout, expire)
+        watchdog.daemon = True
+        watchdog.start()
         headers = {"Accept": "application/json"}
         if self.token is not None:
             headers["Authorization"] = f"Bearer {self.token}"
@@ -186,6 +203,10 @@ class GroundClient:
                 raise _bad("timeout") from None
             except OSError:
                 raise _ConnectError from None
+            with lock:
+                if expired or end - time.monotonic() <= 0:
+                    raise _bad("timeout")
+                conn.sock.settimeout(end - time.monotonic())
             conn.request(method, path, body, headers)
             resp = conn.getresponse()
             length = resp.getheader("Content-Length", "")
@@ -198,8 +219,9 @@ class GroundClient:
         except TimeoutError:
             raise _bad("timeout") from None
         except OSError, http.client.HTTPException:
-            raise _bad("transport") from None
+            raise _bad("timeout" if expired else "transport") from None
         finally:
+            watchdog.cancel()
             conn.close()
 
     def _checked(self, status: int, data: bytes) -> bytes:
@@ -226,6 +248,7 @@ class GroundClient:
         as_of: date | str | None = None,
         include_superseded: bool = False,
         tags: list[str] | None = None,
+        max_items: int | None = None,
     ) -> Result:
         if not isinstance(query, str) or not query.strip():
             raise ValueError("query must be a non-empty string")
@@ -233,8 +256,12 @@ class GroundClient:
             raise ValueError("labels must be a non-empty list of strings")
         if type(deadline_ms) is not int or deadline_ms < 1:
             raise ValueError("deadline_ms must be an integer of at least 1")
+        if max_items is not None and (type(max_items) is not int or max_items < 1):
+            raise ValueError("max_items must be an integer of at least 1")
         allowed = set(labels)
         request = {"query": query, "labels": sorted(allowed)}
+        if max_items is not None:
+            request["max_items"] = max_items
         if as_of is not None:
             request["as_of"] = as_of if isinstance(as_of, str) else as_of.isoformat()
         if include_superseded:

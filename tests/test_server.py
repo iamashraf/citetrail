@@ -8,6 +8,7 @@ import pytest
 from citetrail import server as srv
 from citetrail.backend import OKFBackend
 from citetrail.bundle import Bundle
+from citetrail.llm import OllamaClient
 from citetrail.server import MAX_BODY_BYTES, Invalid, make_server, validate
 from conftest import opened, said
 
@@ -500,3 +501,114 @@ def test_int_a_burst_never_exceeds_the_cap_inside_the_model(serve):
     for t in threads:
         t.join(20)
     assert peak[0] <= 2 and set(codes) <= {200, 429} and codes.count(200) >= 2
+
+
+# --- /readyz -------------------------------------------------------------------------------
+
+
+def ollama(handle, calls):
+    def run(request):
+        calls.append(request.url.path)
+        return handle(request)
+
+    return OllamaClient("m", transport=httpx.MockTransport(run))
+
+
+def ready_server(make_bundle, llm):
+    server = make_server(OKFBackend(Bundle(make_bundle()), llm), TOKEN)
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+    return server, f"http://127.0.0.1:{server.server_address[1]}"
+
+
+@pytest.fixture
+def ready_up(make_bundle):
+    started = []
+
+    def start(llm):
+        server, url = ready_server(make_bundle, llm)
+        started.append(server)
+        return server, url
+
+    yield start
+    for server in started:
+        server.shutdown()
+        server.server_close()
+
+
+UP = lambda request: httpx.Response(200, json={"models": []})  # noqa: E731
+DOWN = lambda request: (_ for _ in ()).throw(httpx.ConnectError("refused /secret/path"))  # noqa: E731
+
+
+def test_int_readyz_is_ready_with_a_fake_model_that_cannot_be_pinged(serve):
+    _, _, url = serve()
+    r = get(url, "/readyz", token=None)
+    assert r.status_code == 200 and r.json() == {"status": "ready"}
+
+
+def test_int_readyz_pings_ollama_and_never_generates(ready_up):
+    calls = []
+    _, url = ready_up(ollama(UP, calls))
+    assert get(url, "/readyz", token=None).status_code == 200
+    assert calls == ["/api/tags"]  # no /api/chat, no /api/generate
+
+
+def test_int_readyz_503_when_the_model_is_unreachable(ready_up):
+    _, url = ready_up(ollama(DOWN, []))
+    r = get(url, "/readyz", token=None)
+    assert r.status_code == 503 and r.json() == {"error": "unavailable"}
+    assert "secret" not in r.text and "refused" not in r.text
+
+
+def test_int_readyz_503_when_ollama_answers_an_error(ready_up):
+    _, url = ready_up(ollama(lambda request: httpx.Response(500, text="/etc/leak"), []))
+    r = get(url, "/readyz", token=None)
+    assert r.status_code == 503 and r.json() == {"error": "unavailable"}
+
+
+def test_int_readyz_503_when_the_bundle_is_missing(serve):
+    _, server, url = serve()
+    server.backend.bundle = None  # a backend that lost its bundle
+    r = get(url, "/readyz", token=None)
+    assert r.status_code == 503 and r.json() == {"error": "unavailable"}
+
+
+def test_int_readyz_503_when_the_index_version_is_empty(serve, tmp_path):
+    _, server, url = serve()
+    server.backend.bundle.index_version = ""
+    assert get(url, "/readyz", token=None).status_code == 503
+    assert str(tmp_path) not in get(url, "/readyz", token=None).text
+
+
+def test_int_readyz_caches_the_model_check_for_five_seconds(ready_up):
+    calls = []
+    server, url = ready_up(ollama(UP, calls))
+    now = [100.0]
+    server.clock = lambda: now[0]
+    for _ in range(3):
+        assert get(url, "/readyz", token=None).status_code == 200
+    assert len(calls) == 1
+    now[0] += srv.READY_TTL_S - 0.1
+    get(url, "/readyz", token=None)
+    assert len(calls) == 1
+    now[0] += 0.2  # past the TTL
+    get(url, "/readyz", token=None)
+    assert len(calls) == 2
+
+
+def test_int_readyz_a_cached_failure_recovers_after_the_ttl(ready_up):
+    state = {"up": False}
+    server, url = ready_up(ollama(lambda r: UP(r) if state["up"] else DOWN(r), []))
+    now = [0.0]
+    server.clock = lambda: now[0]
+    assert get(url, "/readyz", token=None).status_code == 503
+    state["up"] = True
+    assert get(url, "/readyz", token=None).status_code == 503  # still cached
+    now[0] += srv.READY_TTL_S + 0.1
+    assert get(url, "/readyz", token=None).status_code == 200
+
+
+def test_int_readyz_needs_no_token_and_ping_sends_no_question(ready_up):
+    seen = []
+    _, url = ready_up(ollama(lambda r: (seen.append(r.content), UP(r))[1], []))
+    get(url, "/readyz?q=QUERYCANARY", token=None)
+    assert seen == [b""]

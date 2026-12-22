@@ -419,3 +419,58 @@ def test_fake_provider_found_and_none_round_trip(fake_backend):
     fake.mode = "none"
     assert b.search("q", "verified").status == "not_in_context"
     assert fake.requests[0]["labels"] == ["public", "verified"]
+
+
+# top_k as max_items, and the deadline
+
+
+def limits(max_items):
+    return {"max_item_chars": 100, "max_items": max_items}
+
+
+@pytest.mark.parametrize(
+    ("top_k", "sent"), [(1, 1), (2, 2), (3, 3), (99, 3), (10**9, 3), (0, 1), (-5, 1)]
+)
+def test_top_k_is_sent_as_max_items_clamped_to_the_providers_limit(top_k, sent):
+    b, stub = backend(limits=limits(3))
+    b.search("q", "unverified", top_k=top_k)
+    assert stub.calls[0][3]["max_items"] == sent
+
+
+def test_absent_top_k_asks_for_synapses_default_of_three():
+    b, stub = backend(limits=limits(5))
+    b.search("q", "unverified")
+    assert stub.calls[0][3]["max_items"] == 3
+
+
+def test_a_boolean_top_k_is_not_taken_for_an_integer():
+    b, stub = backend(limits=limits(5))
+    b.search("q", "unverified", top_k=True)
+    assert stub.calls[0][3]["max_items"] is None
+
+
+def test_no_declared_limit_sends_no_max_items():
+    b, stub = backend()  # limits without max_items
+    b.search("q", "unverified", top_k=4)
+    assert stub.calls[0][3]["max_items"] is None
+
+
+@pytest.mark.parametrize("declared", [0, -1, True, "3", None])
+def test_a_nonsense_declared_limit_is_ignored_not_trusted(declared):
+    b, stub = backend(limits=limits(declared))
+    b.search("q", "unverified", top_k=4)
+    assert stub.calls[0][3]["max_items"] is None
+
+
+def test_a_deadline_from_synapse_is_used_else_the_fixed_two_seconds():
+    b, stub = backend()
+    b.search("q", "unverified", deadline_ms=750)
+    b.search("q", "unverified")
+    assert [c[2] for c in stub.calls] == [750, 2000]
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, 1.5, "9", None])
+def test_a_bad_deadline_falls_back_to_the_fixed_two_seconds(bad):
+    b, stub = backend()
+    b.search("q", "unverified", deadline_ms=bad)
+    assert stub.calls[0][2] == 2000

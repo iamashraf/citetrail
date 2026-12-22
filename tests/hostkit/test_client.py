@@ -1,6 +1,8 @@
 import datetime
 import hashlib
 import json
+import socket
+import threading
 import time
 
 import pytest
@@ -284,7 +286,7 @@ def test_unit_socket_timeout_is_bounded_by_the_deadline_and_the_client_cap():
     c.ground("q", ["public"], 100)
     c.timeout_s = 0.05
     c.ground("q", ["public"], 100_000)
-    assert c.sent[0][1] == pytest.approx(0.35) and c.sent[1][1] == 0.05
+    assert c.sent[0][1] == pytest.approx(0.2) and c.sent[1][1] == 0.05
 
 
 # --- integration: real HTTP against the fault-injecting fake -----------------------------------
@@ -415,3 +417,85 @@ def test_int_register_on_a_dead_provider_is_unavailable(fake):
     fake.stop()
     with pytest.raises(ProviderUnavailable):
         client(fake).register()
+
+
+# --- wall-clock deadline: a slow drip cannot outlast it ----------------------------------------
+
+
+class Drip:
+    """Accepts one request, then sends a valid reply one byte per gap, headers included."""
+
+    def __init__(self, gap=0.1, header_only=False):
+        self.gap, self.header_only = gap, header_only
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(4)
+        self.url = f"http://127.0.0.1:{self.sock.getsockname()[1]}"
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._drip, args=(conn,), daemon=True).start()
+
+    def _drip(self, conn):
+        try:
+            conn.recv(65536)
+            payload = b"x" * 5000
+            reply = b"HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n" + payload
+            for i in range(len(reply)):
+                conn.sendall(reply[i : i + 1])
+                time.sleep(self.gap)
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.sock.close()
+
+
+@pytest.mark.parametrize("deadline_ms", [300, 1000])
+def test_int_slow_drip_server_fails_within_the_deadline(deadline_ms):
+    with Drip() as drip:
+        start = time.monotonic()
+        # the client cap is far above the deadline: only the wall clock can stop the drip
+        assert reason(lambda: GroundClient(drip.url, TOKEN, timeout_s=30).ground(
+            "q", ["public"], deadline_ms)) == "timeout"  # fmt: skip
+        assert time.monotonic() - start < deadline_ms / 1000 + 0.15
+
+
+def test_int_slow_drip_on_register_is_bounded_by_the_client_cap():
+    with Drip() as drip:
+        start = time.monotonic()
+        with pytest.raises(ProviderUnavailable) as err:
+            GroundClient(drip.url, TOKEN, timeout_s=0.3).register()
+        assert err.value.reason == "timeout" and time.monotonic() - start < 0.45
+
+
+def test_int_fast_server_is_unaffected_by_the_deadline(fake):
+    start = time.monotonic()
+    assert ground(client(fake), deadline_ms=2000).status == "found"
+    assert time.monotonic() - start < 1.0
+
+
+# --- max_items -----------------------------------------------------------------------------
+
+
+def test_int_max_items_is_sent_when_given_and_absent_otherwise(fake):
+    ground(client(fake), max_items=3)
+    ground(client(fake))
+    assert fake.requests[0]["max_items"] == 3 and "max_items" not in fake.requests[1]
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, 1.5, "2"])
+def test_edge_bad_max_items_is_refused_before_any_request(fake, bad):
+    with pytest.raises(ValueError):
+        ground(client(fake), max_items=bad)
+    assert fake.calls == 0
