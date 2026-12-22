@@ -145,7 +145,8 @@ class Router:
         for field in ("as_of", "include_superseded"):  # never send a narrowing field unsupported
             if args.get(field) not in (None, False) and supports.get(field) is not True:
                 return f"unsupported_{field}"
-        if not set(args["labels"]) & set(caps.get("labels") or args["labels"]):
+        declared = caps.get("labels")  # [] declares nothing: no label of the host matches
+        if declared is not None and not set(args["labels"]) & set(declared):
             return "labels_mismatch"  # none of the labels the host sends is one it declares
         cap = (caps.get("limits") or {}).get("max_query_chars")
         if type(cap) is int and len(args["query"]) > cap:

@@ -59,6 +59,19 @@ def test_evidence_with_a_label_the_host_does_not_know_is_unavailable_and_the_cha
     assert "HR ONLY" not in str(reply)
 
 
+def test_a_provider_that_declares_no_labels_is_unavailable_unsent(fakes):
+    b = fakes(name="citesearch", caps={"labels": []})
+    reply = ask(router(entry(b)))
+    assert reply.status == "unavailable" and reply.reason == "labels_mismatch" and b.calls == 0
+
+
+def test_a_query_too_long_for_the_only_provider_is_unavailable_not_cached_and_unsent(fakes):
+    b = fakes(name="citesearch", caps={"limits": {"max_query_chars": 120}})
+    reply = ask(router(entry(b)), query="q" * 200)
+    assert (reply.status, reply.reason, reply.cacheable) == ("unavailable", "query_too_long", False)
+    assert b.calls == 0
+
+
 def test_a_provider_whose_declared_labels_miss_the_host_labels_is_unavailable_unsent(fakes):
     b = fakes(name="citesearch", caps={"labels": ["open", "staff"]})
     reply = ask(router(entry(b)))  # the host asks for "public", which B never declared
