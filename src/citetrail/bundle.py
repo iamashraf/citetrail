@@ -44,10 +44,14 @@ class InvalidDocument(ValueError):
         self.field = field
 
 
-def check_document(doc_id: str, meta: dict, text: str) -> None:
-    """Raise InvalidDocument(field) unless the id, front matter and body can be built."""
+def check_id(doc_id: str) -> None:
     if not DOC_ID.fullmatch(doc_id) or doc_id in RESERVED:
         raise InvalidDocument("id")
+
+
+def check_document(doc_id: str, meta: dict, text: str) -> None:
+    """Raise InvalidDocument(field) unless the id, front matter and body can be built."""
+    check_id(doc_id)
     newer = meta.get("superseded_by")
     if newer is not None and (
         not isinstance(newer, str) or not DOC_ID.fullmatch(newer) or newer == doc_id
@@ -150,6 +154,12 @@ def _render(source: Path, out: Path) -> int:
     entries = "".join(_entry(s.title(), f"{s}/index.md", d) for s, d in SECTIONS.items())
     _write(out / "index.md", _front(root) + "# Sections\n\n" + entries)
     return len(docs)
+
+
+def dry_build(source: Path, scratch: Path) -> None:
+    """Build and load-check source in scratch (a new dir the caller removes). Raises if it fails."""
+    _render(source, scratch)
+    Bundle(scratch)
 
 
 def _versions(out: Path) -> list[Path]:
