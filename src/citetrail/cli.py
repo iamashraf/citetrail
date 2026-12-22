@@ -10,6 +10,7 @@ import typer
 
 from citetrail import bundle as okf
 from citetrail import eval as evaluation
+from citetrail import ingest
 from citetrail import server as webserver
 from citetrail.backend import load_backend, load_config
 from citetrail.contract import KnowledgeUnavailable
@@ -25,7 +26,8 @@ Verified = Annotated[bool, typer.Option(help="include existing-customer document
 def build(source: Path = Path("corpus/synapse-docs"), config: Config = CONFIG):
     """Turn the documents into an OKF bundle."""
     out = config.parent / load_config(config)["bundle"]
-    typer.echo(f"{okf.build(source, out)} concepts written to {out}")
+    with ingest.source_lock(source):  # a serving process that ingests holds the same lock
+        typer.echo(f"{okf.build(source, out)} concepts written to {out}")
 
 
 @app.command()
@@ -55,18 +57,38 @@ def serve(
         typer.Option(help="allowed client URI SAN, exact match, repeatable"),
     ] = None,
     insecure_localhost: Annotated[bool, typer.Option(help="dev only: plain HTTP")] = False,
+    source: Annotated[Path, typer.Option(help="ingested documents (with a write token)")] = Path(
+        "data/source"
+    ),
+    tls_ingest_san: Annotated[
+        list[str] | None,
+        typer.Option(help="allowed client URI SAN for the write routes, exact, repeatable"),
+    ] = None,
+    ingest_label: Annotated[
+        list[str] | None,
+        typer.Option(help="a label a document may carry; repeatable; none listed means any"),
+    ] = None,
 ):
-    """Serve the provider API over mutual TLS. The bearer token comes from CITETRAIL_TOKEN."""
+    """Serve the provider API over mutual TLS. The bearer token comes from CITETRAIL_TOKEN.
+
+    CITETRAIL_WRITE_TOKEN turns on document ingest (/v1/documents). It must differ from the read
+    token. The documents live in --source and the bundle is rebuilt from them at start.
+    """
 
     def refuse(message: str):
         typer.echo(message, err=True)
         raise typer.Exit(2)
 
     token = os.environ.get("CITETRAIL_TOKEN") or None
+    write_token = os.environ.get("CITETRAIL_WRITE_TOKEN") or None
+    if write_token and write_token == token:
+        refuse("CITETRAIL_WRITE_TOKEN must differ from CITETRAIL_TOKEN")
+    if not write_token and (tls_ingest_san or ingest_label):
+        refuse("--tls-ingest-san and --ingest-label need CITETRAIL_WRITE_TOKEN")
     files = {"--tls-cert": tls_cert, "--tls-key": tls_key, "--tls-client-ca": tls_client_ca}
     context = None
     if insecure_localhost:
-        if any(files.values()) or tls_client_san:
+        if any(files.values()) or tls_client_san or tls_ingest_san:
             refuse("--insecure-localhost cannot be combined with --tls-* flags")
         if host not in webserver.LOOPBACK:
             refuse("--insecure-localhost may only listen on a loopback address")
@@ -89,11 +111,23 @@ def serve(
                 "WARNING: no --tls-client-san: any client identity from the client CA is accepted.",
                 err=True,
             )
+        if write_token and not tls_ingest_san:
+            typer.echo(
+                "WARNING: no --tls-ingest-san: any client identity from the client CA may write.",
+                err=True,
+            )
+    store = None
     try:
+        if write_token:
+            bundle_path = config.parent / load_config(config)["bundle"]
+            labels = frozenset(ingest_label) if ingest_label else None
+            store = ingest.Store(source, bundle_path, labels)
+            store.start()  # rebuild from source before the first request
         backend = load_backend(config)
         server = webserver.make_server(
-            backend, token, host, port, max_concurrency, context, tuple(tls_client_san or ())
-        )
+            backend, token, host, port, max_concurrency, context, tuple(tls_client_san or ()),
+            write_token, tuple(tls_ingest_san or ()), store,
+        )  # fmt: skip
     except ValueError as err:
         refuse(str(err))
     scheme = "https" if context else "http"
