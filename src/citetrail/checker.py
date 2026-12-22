@@ -6,6 +6,7 @@ Replay over a saved eval report: python -m citetrail.checker reports/eval.json r
 import json
 import sys
 from datetime import date
+from importlib.resources import files
 from pathlib import Path
 from string import Template
 
@@ -14,7 +15,7 @@ from citetrail.bundle import Bundle, Concept
 from citetrail.grounding import code_check
 from citetrail.llm import LLMClient, OllamaClient
 
-PROMPTS = Path(__file__).parents[2] / "prompts"
+PROMPTS = files("citetrail") / "prompts"
 
 
 def _tool(**params: str) -> list[dict]:

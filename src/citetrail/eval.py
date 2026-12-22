@@ -14,6 +14,7 @@ Either kind: error when the backend or the judge could not run.
 import json
 import re
 from collections import Counter
+from importlib.resources import files
 from pathlib import Path
 from string import Template
 from typing import Any
@@ -23,7 +24,7 @@ import httpx
 from citetrail.contract import KnowledgeBackend, KnowledgeUnavailable
 from citetrail.llm import LLMClient
 
-JUDGE_PROMPT = Path("prompts/eval_judge.txt")
+JUDGE_PROMPT = files("citetrail") / "prompts" / "eval_judge.txt"
 
 
 def load_questions(path: Path) -> list[dict[str, Any]]:

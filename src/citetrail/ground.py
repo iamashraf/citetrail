@@ -8,6 +8,7 @@ from importlib.metadata import version
 from citetrail.contract import KnowledgeBackend
 
 MAX_ITEMS = 5
+PROVIDER = {"name": "citetrail", "version": version("citetrail")}
 # the backend's failure codes, as the contract's reasons
 REASONS = {
     "uncited": "below_gate",
@@ -38,7 +39,7 @@ def ground(backend: KnowledgeBackend, request: dict) -> dict:
         "status": "none" if result.declined else "found",
         "evidence": [],
         "index_version": backend.bundle.index_version,
-        "provider": {"name": "citetrail", "version": version("citetrail")},
+        "provider": PROVIDER,
     }
     if result.declined:
         response["reason"] = REASONS[result.failures[0]]

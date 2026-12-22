@@ -1,6 +1,7 @@
-"""citetrail build | ask | web | eval"""
+"""citetrail build | ask | serve | eval"""
 
 import json
+import os
 from pathlib import Path
 from typing import Annotated
 
@@ -8,7 +9,7 @@ import typer
 
 from citetrail import bundle as okf
 from citetrail import eval as evaluation
-from citetrail import web as webui
+from citetrail import server as webserver
 from citetrail.backend import load_backend, load_config
 from citetrail.contract import KnowledgeUnavailable
 from citetrail.llm import OllamaClient
@@ -40,10 +41,24 @@ def ask(question: str, config: Config = CONFIG, verified: Verified = False):
 
 
 @app.command()
-def web(config: Config = CONFIG, port: int = 8765, verified: Verified = False):
-    """Serve the local web page on 127.0.0.1."""
-    server = webui.make_server(load_backend(config), port, "verified" if verified else "unverified")
-    typer.echo(f"http://{webui.HOST}:{port}")
+def serve(
+    config: Config = CONFIG,
+    host: str = webserver.HOST,
+    port: int = 8765,
+    max_concurrency: int = 2,
+    insecure_localhost: Annotated[bool, typer.Option(help="no token; loopback only")] = False,
+):
+    """Serve the provider API. The bearer token comes from CITETRAIL_TOKEN."""
+    token = os.environ.get("CITETRAIL_TOKEN") or None
+    if token is None and not insecure_localhost:
+        typer.echo("set CITETRAIL_TOKEN, or pass --insecure-localhost", err=True)
+        raise typer.Exit(2)
+    try:
+        server = webserver.make_server(load_backend(config), token, host, port, max_concurrency)
+    except ValueError as err:
+        typer.echo(str(err), err=True)
+        raise typer.Exit(2) from err
+    typer.echo(f"http://{host}:{server.server_address[1]}")
     server.serve_forever()
 
 
