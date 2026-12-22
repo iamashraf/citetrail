@@ -18,6 +18,10 @@ class BundleBackend(KnowledgeBackend, Protocol):
     bundle: Bundle
     llm: LLMClient
 
+    def with_bundle(self, bundle: Bundle) -> BundleBackend:
+        """The same backend over the bundle a write just swapped in."""
+        ...
+
 
 def capabilities(backend: BundleBackend, max_concurrency: int, store: Store | None = None) -> dict:
     """supports.ingest is present and true only when a store (a write token) is configured."""

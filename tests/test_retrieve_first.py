@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -10,7 +11,7 @@ from citetrail.backend import OKFBackend, load_backend
 from citetrail.bundle import Bundle, Concept
 from citetrail.contract import KnowledgeUnavailable
 from citetrail.ground import ground
-from citetrail.retrieve import excerpt, search
+from citetrail.retrieve import Retriever, excerpt
 from conftest import Scripted
 
 CARDS = "/docs/fees-cards.md"
@@ -28,6 +29,12 @@ def backend(make_bundle, llm, extra=None, **kw):
 def ask(make_bundle, llm, question="late payment fee", labels=("public",), extra=None, **kw):
     b = backend(make_bundle, llm, extra)
     return b.answer(question, labels=frozenset(labels), **kw)
+
+
+def search(cs, query, k):
+    """BM25 only: a Retriever with no embedder."""
+    bundle = SimpleNamespace(concepts={c.path: c for c in cs}, index_version="v")
+    return Retriever(bundle).search(cs, query, k)
 
 
 def concept(name, title, body, tags=()):

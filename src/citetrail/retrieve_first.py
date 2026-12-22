@@ -6,15 +6,17 @@ from citetrail.contract import Answer
 from citetrail.llm import LLMClient
 from citetrail.prompts import MAX_QUOTE_TOKENS, RETRIEVE_SYSTEM
 from citetrail.reader import Reader, visible
-from citetrail.retrieve import excerpt, search
+from citetrail.retrieve import QUERY_TIMEOUT, Retriever, excerpt
 from citetrail.support import Query, chat, citation, declined, parse_reply, time_left
 
 
-def retrieve_first(reader: Reader, llm: LLMClient, k: int, q: Query) -> Answer:
+def retrieve_first(
+    reader: Reader, llm: LLMClient, retriever: Retriever, k: int, q: Query
+) -> Answer:
     old_ok = q.past or q.include_superseded or q.as_of is not None
     read: dict[str, Concept] = {}
     trace: list[str] = []
-    shown = _shown(reader, k, q, old_ok, read, trace)
+    shown = _shown(reader, retriever, k, q, old_ok, read, trace)
     telemetry.record({"citetrail.offered": list(read)})
     if not shown:
         return declined("model_declined", trace)
@@ -36,7 +38,13 @@ def retrieve_first(reader: Reader, llm: LLMClient, k: int, q: Query) -> Answer:
 
 
 def _shown(
-    reader: Reader, k: int, q: Query, old_ok: bool, read: dict[str, Concept], trace: list[str]
+    reader: Reader,
+    retriever: Retriever,
+    k: int,
+    q: Query,
+    old_ok: bool,
+    read: dict[str, Concept],
+    trace: list[str],
 ) -> list[str]:
     """The top k search hits as the model sees them, each cut to its best excerpt."""
     pool = [
@@ -45,7 +53,8 @@ def _shown(
         if visible(c, q.labels) and (old_ok or c.meta.get("status") != "deprecated")
     ]
     shown = []
-    for c in search(pool, q.question, k):
+    left = time_left(q.end).get("timeout", QUERY_TIMEOUT)
+    for c in retriever.search(pool, q.question, k, left):
         before = set(read)
         text = reader.open(c.path, q.labels, old_ok, read, trace, q.as_of)
         if new := set(read) - before:  # a refused or repeated file adds nothing

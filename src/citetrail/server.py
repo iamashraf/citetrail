@@ -6,7 +6,6 @@ a listing. Those routes take the write token and the write identity, never the r
 Standard library only. No response or log line holds a question, a path or exception text.
 """
 
-import copy
 import hmac
 import json
 import ssl
@@ -243,8 +242,7 @@ class _Server(ThreadingHTTPServer):
         return self._live[1]
 
     def swap(self, bundle: Bundle) -> None:
-        backend = copy.copy(self.backend)  # same model and settings, the new bundle
-        backend.bundle = bundle
+        backend = self.backend.with_bundle(bundle)  # same model and settings, the new bundle
         self._live = (backend, capabilities(backend, self.max_concurrency, self.store))
 
     def get_request(self):

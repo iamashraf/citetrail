@@ -1,5 +1,6 @@
 """The OKF knowledge backend: a model walks the index and links, then code checks its answer."""
 
+import copy
 import time
 from datetime import date
 from pathlib import Path
@@ -10,11 +11,15 @@ from citetrail import telemetry
 from citetrail.agent import Agent
 from citetrail.bundle import Bundle
 from citetrail.contract import REFUSAL, Answer, Tier
-from citetrail.llm import LLMClient, OllamaClient
+from citetrail.embeddings import Embedder
+from citetrail.llm import LLMClient, OllamaClient, OllamaEmbedder
 from citetrail.prompts import MAX_QUESTION, MODES, TIER_LABELS
 from citetrail.reader import Reader
+from citetrail.retrieve import Retriever
 from citetrail.retrieve_first import retrieve_first
 from citetrail.support import Query, period
+
+WARM_WAIT = 60.0  # seconds a start waits for the search index; after that BM25 serves meanwhile
 
 
 class OKFBackend:
@@ -26,15 +31,25 @@ class OKFBackend:
         today: date | None = None,
         mode: str = "agent",
         k: int = 4,
+        embedder: Embedder | None = None,
+        embeddings_cache: Path | None = None,
     ):
         if mode not in MODES:
             raise ValueError(f"unknown mode: {mode}")
         self.bundle = bundle
+        self.retriever = Retriever(bundle, embedder, embeddings_cache)
         self.llm = llm
         self.max_steps = max_steps
         self.today = today
         self.mode = mode
         self.k = k
+
+    def with_bundle(self, bundle: Bundle) -> OKFBackend:
+        """The same backend over a new bundle (a write swapped it): its search index follows."""
+        swapped = copy.copy(self)
+        swapped.bundle = bundle
+        swapped.retriever = self.retriever.for_bundle(bundle)
+        return swapped
 
     def answer(
         self,
@@ -88,7 +103,7 @@ class OKFBackend:
     def _run(self, query: Query) -> Answer:
         reader = Reader(self.bundle)
         if self.mode == "retrieve_first":
-            return retrieve_first(reader, self.llm, self.k, query)
+            return retrieve_first(reader, self.llm, self.retriever, self.k, query)
         return Agent(reader, self.llm, self.max_steps, query).run()
 
 
@@ -103,12 +118,20 @@ def load_backend(path: Path = Path("config.yaml")) -> OKFBackend:
         raise ValueError(f"unknown backend: {cfg.get('backend')}")
     telemetry.setup()
     llm = OllamaClient(cfg["model"], cfg["base_url"], cfg["num_ctx"])
-    bundle = Bundle(path.parent / cfg["bundle"])
-    return OKFBackend(
-        bundle,
+    root = path.parent / cfg["bundle"]
+    mode = cfg.get("mode", "agent")
+    embedder = None
+    if mode == "retrieve_first" and cfg.get("embed_model"):
+        embedder = OllamaEmbedder(cfg["embed_model"], cfg["base_url"])
+    backend = OKFBackend(
+        Bundle(root),
         llm,
         cfg["max_steps"],
         cfg.get("today"),
-        cfg.get("mode", "agent"),
+        mode,
         cfg.get("retrieve_k", 4),
+        embedder,
+        root.with_name(f"{root.name}.embeddings.json"),
     )
+    backend.retriever.ready.wait(WARM_WAIT)  # a cold start builds the index once, then it is a file
+    return backend

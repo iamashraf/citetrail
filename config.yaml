@@ -8,5 +8,7 @@ max_steps: 8
 # agent: the model walks the files (default). retrieve_first: search, then one model call.
 mode: agent
 retrieve_k: 4
+# retrieve_first searches by meaning with this Ollama model, and by words (BM25) if it is down.
+embed_model: nomic-embed-text
 # "last year" is relative to this date (YYYY-MM-DD). The documents are the 2026 edition.
 today: 2026-12-03
