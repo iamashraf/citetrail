@@ -1,0 +1,10 @@
+# Offline: no model, no GPU. Run from this folder (see evals/README.md):
+#   uv run python make_offline_tests.py
+#   PROMPTFOO_PYTHON=../../.venv/bin/python npx promptfoo@0.128.0 eval -c offline.yaml --no-cache
+# Expected: every test passes except attack H01 (the wrong-row known gap).
+description: citetrail provider, scripted model, tune questions and red-team attacks
+prompts:
+  - "{{question}}"
+providers:
+  - id: file://provider_ground.py
+tests: file://offline_tests.yaml

@@ -1,0 +1,6 @@
+# Input rails for a citetrail query. No model is configured: the checks are deterministic code.
+models: []
+rails:
+  input:
+    flows:
+      - check query

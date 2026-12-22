@@ -1,0 +1,8 @@
+define bot refuse
+  "refused"
+
+define flow check query
+  $refused = execute citetrail_check(query=$user_message)
+  if $refused
+    bot refuse
+    stop

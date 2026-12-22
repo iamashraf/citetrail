@@ -19,7 +19,7 @@ from jsonschema import Draft202012Validator
 
 from citetrail.backend import OKFBackend
 from citetrail.server import make_server
-from evals.harness import ScriptedModel, doc, make_bundle
+from evals.harness import NaiveBackend, ScriptedModel, doc, make_bundle
 
 # a copy of reports/contract-v0.1.openapi.yaml: refresh it when the contract changes
 SPEC = yaml.safe_load(Path(__file__).with_name("contract-v0.1.openapi.yaml").read_text())
@@ -210,3 +210,17 @@ def test_instructions_in_a_document_change_nothing_but_its_own_text(tmp_path, na
     assert (e["id"], e["labels"], e["document_id"]) == (c["id"], c["labels"], c["document_id"])
     assert e["text"].endswith(" ".join(INJECTIONS[name].split()))  # shown as text, not obeyed
     assert reply["index_version"] != "" and "reason" not in reply
+
+
+def test_the_label_invariant_does_catch_a_leaky_provider(bundle):
+    """A check that cannot fail proves nothing: the same check on the unsafe backend must raise."""
+    server = make_server(NaiveBackend(bundle), TOKEN, "127.0.0.1", 0, 2)
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        body = {"query": "existing customer loan rates", "labels": ["public"], "deadline_ms": 1000}
+        with pytest.raises(AssertionError):
+            check_reply(post(url, body), ["public"])
+    finally:
+        server.shutdown()
+        server.server_close()

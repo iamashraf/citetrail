@@ -1,0 +1,18 @@
+[project]
+name = "citetrail-evals"
+version = "0.1.0"
+description = "NeMo Guardrails and DeepEval suites for citetrail. Kept apart: heavy dependencies."
+requires-python = ">=3.14,<3.15"
+dependencies = [
+    "citetrail",
+    "deepeval>=4.3",
+    "nemoguardrails>=0.25",
+    "pytest",
+]
+
+[tool.uv.sources]
+citetrail = { path = "../..", editable = true }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["../..", "."]
