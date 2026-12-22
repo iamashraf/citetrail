@@ -75,8 +75,11 @@ def test_unit_content_sha_mismatch_is_422():
         ({"effective_date": "20260101"}, "effective_date"),
         ({"tags": ["a b"]}, "tags"),
         ({"tags": "a"}, "tags"),
-        ({"superseded_by": "../x"}, "superseded_by"),
-        ({"superseded_by": "fees-a"}, "superseded_by"),
+        ({"supersedes": ["../x"]}, "supersedes"),
+        ({"supersedes": ["fees-a"]}, "supersedes"),
+        ({"supersedes": "fees-b"}, "supersedes"),
+        ({"text": "# T\r\n\r\np"}, "text"),
+        ({"text": chr(0xFEFF) + "# T\n\np"}, "text"),
         ({"approved_by": 5}, "approved_by"),
         ({"text": 5}, "text"),
         ({"text": chr(0xD800)}, "text"),
@@ -151,59 +154,94 @@ def test_identical_content_gives_the_same_index_version(store, tmp_path):
     assert store.bundle.index_version == first
 
 
-def test_withdraw_deletes_the_text_and_keeps_a_tombstone(store):
+def test_withdraw_deletes_the_text_and_the_tombstone_is_final(store):
     store.put("fees-a", body(revision=1))
-    state, result = store.withdraw("fees-a", 2)
+    state, result = store.withdraw("fees-a")
     assert result == "applied" and state["state"] == "withdrawn" and "withdrawn_at" in state
+    assert state["withdrawn_index_version"] == store.bundle.index_version == state["index_version"]
     assert "fees/fees-a.md" not in store.bundle.concepts
     assert not (store.source / "fees-a.md").exists()
     assert "late payment" not in store.manifest_path.read_text()
     assert not list(store.out.parent.rglob("fees-a.md"))
-    assert store.withdraw("fees-a", 2)[1] == "noop"
-    assert reject(store.withdraw, "fees-a", 1) == (409, "stale_revision", None)
-    assert reject(store.put, "fees-a", body(revision=1))[1] == "stale_revision"  # no resurrection
-    assert store.put("fees-a", body(revision=3))[1] == "applied"  # a newer edition may return
+    assert store.withdraw("fees-a")[1] == "noop"  # unconditional, a retry is safe
+    for revision in (1, 2, 99):  # whatever the revision, a withdrawn id never comes back
+        assert reject(store.put, "fees-a", body(revision=revision)) == (409, "withdrawn", None)
 
 
-def test_withdraw_of_an_unknown_id_makes_a_tombstone_and_retries_are_safe(store):
+def test_withdraw_of_an_unknown_id_makes_a_final_tombstone(store):
     iv = store.bundle.index_version
-    assert store.withdraw("fees-never", 5)[1] == "applied"
-    assert store.withdraw("fees-never", 5)[1] == "noop"
+    assert store.withdraw("fees-never")[1] == "applied"
+    assert store.withdraw("fees-never")[1] == "noop"
     assert store.bundle.index_version == iv
-    assert reject(store.put, "fees-never", body(revision=4))[1] == "stale_revision"
-    assert reject(store.withdraw, "Bad", 1) == (422, "invalid", "id")
-    assert reject(store.withdraw, "ok", "1") == (422, "invalid", "revision")
+    assert reject(store.put, "fees-never", body()) == (409, "withdrawn", None)
+    assert reject(store.withdraw, "Bad") == (422, "invalid", "id")
+    assert reject(store.withdraw, "ok", "later") == (422, "invalid", "reason")
 
 
-def test_withdraw_at_the_live_revision_is_a_conflict(store):
-    store.put("fees-a", body(revision=3))
-    assert reject(store.withdraw, "fees-a", 3)[1] == "revision_conflict"
+def test_unrouted_deletes_the_text_but_the_id_may_return(store):
+    store.put("fees-a", body())
+    state, _ = store.withdraw("fees-a", "unrouted")
+    assert state["state"] == "unrouted" and "fees/fees-a.md" not in store.bundle.concepts
+    assert store.get("fees-a") is None
+    assert store.put("fees-a", body())[1] == "applied"
 
 
-def test_superseded_by_must_exist_and_may_not_cycle(store):
-    assert reject(store.put, "fees-a", body(superseded_by="fees-b")) == (
-        422, "invalid", "superseded_by",
-    )  # fmt: skip
-    store.put("fees-b", body())
-    store.put("fees-a", body(superseded_by="fees-b"))
+def test_revision_is_optional_and_only_checked_for_a_live_document(store):
+    no_revision = {k: v for k, v in body().items() if k != "revision"}
+    state, _ = store.put("fees-a", no_revision)
+    assert state["revision"] == 1
+    assert store.put("fees-a", no_revision)[1] == "noop"
     assert (
-        reject(store.put, "fees-b", body(revision=2, superseded_by="fees-a"))[2] == "superseded_by"
+        reject(store.put, "fees-a", {**no_revision, "labels": ["staff"]})[1] == "revision_conflict"
     )
-    store.put("fees-c", body(superseded_by="fees-a"))
+
+
+def test_supersedes_applies_the_new_and_tombstones_the_old_in_one_swap(store):
+    store.put("fees-old", body())
+    store.put("fees-older", body("# Older\n\nx\n"))
+    seen = []
+    store.on_change = lambda bundle: seen.append(bundle.index_version)
+    state, result = store.put("fees-new", body(supersedes=["fees-old", "fees-older", "fees-gone"]))
+    assert result == "applied" and len(seen) == 1 and seen[0] == state["index_version"]
+    assert set(store.bundle.concepts) == {"fees/fees-new.md"}
+    for old in ("fees-old", "fees-older", "fees-gone"):  # an unknown id is tombstoned too
+        assert store.get(old)["state"] == "withdrawn"
+        assert store.get(old)["withdrawn_index_version"] == state["index_version"]
+        assert reject(store.put, old, body())[1] == "withdrawn"
+    assert store.get("fees-new")["supersedes"] == ["fees-gone", "fees-old", "fees-older"]
     assert (
-        reject(store.put, "fees-b", body(revision=2, superseded_by="fees-c"))[2] == "superseded_by"
+        store.put("fees-new", body(supersedes=["fees-old", "fees-older", "fees-gone"]))[1] == "noop"
     )
-    meta = store.bundle.concepts["fees/fees-a.md"].meta
-    assert meta["status"] == "deprecated" and meta["superseded_by"] == "/fees/fees-b.md"
 
 
-def test_withdrawing_a_successor_keeps_the_old_edition_deprecated(store):
-    store.put("fees-new", body())
-    store.put("fees-old", body(superseded_by="fees-new"))
-    store.withdraw("fees-new", 2)
-    meta = store.bundle.concepts["fees/fees-old.md"].meta
-    assert meta["status"] == "deprecated" and "superseded_by" not in meta
-    assert reject(store.put, "fees-x", body(superseded_by="fees-new"))[2] == "superseded_by"
+def test_supersedes_is_part_of_the_record_hash(store):
+    store.put("fees-a", body())
+    assert reject(store.put, "fees-a", body(supersedes=["fees-x"]))[1] == "revision_conflict"
+
+
+def test_a_bad_supersedes_changes_nothing(store):
+    store.put("fees-old", body())
+    iv = store.bundle.index_version
+    assert reject(store.put, "fees-new", body("no title", supersedes=["fees-old"]))[0] == 422
+    assert store.bundle.index_version == iv and store.get("fees-old")["state"] == "indexed"
+    assert reject(store.put, "fees-new", body(supersedes=["fees-new"]))[2] == "supersedes"
+    assert reject(store.put, "fees-new", body(supersedes=["../x"]))[2] == "supersedes"
+    assert reject(store.put, "fees-new", body(supersedes="fees-old"))[2] == "supersedes"
+    assert reject(store.put, "fees-new", body(supersedes=["a"] * 17))[2] == "supersedes"
+
+
+def test_dry_run_checks_everything_and_stores_nothing(store):
+    iv, manifest = store.bundle.index_version, store.manifest_path.exists()
+    state, result = store.put("fees-a", body(), dry_run=True)
+    assert result == "valid" and state["record_sha256"] and state["content_sha256"]
+    assert store.bundle.index_version == iv and store.manifest_path.exists() == manifest
+    assert not (store.source / "fees-a.md").exists()
+    assert reject(store.put, "fees-a", body("no title"), True)[0] == 422
+    assert reject(store.put, "index", body(), True)[2] == "id"
+    store.put("fees-a", body())
+    assert reject(store.put, "fees-a", body(revision=1, labels=["staff"]), True)[1] == (
+        "revision_conflict"
+    )
 
 
 def test_a_bad_document_changes_nothing(store):
@@ -222,7 +260,7 @@ def test_max_documents(tmp_path):
     s.put("b", body())
     assert reject(s.put, "c", body()) == (413, "too_large", "documents")
     s.put("b", body(revision=2, labels=["staff"]))  # a replace is not a new document
-    s.withdraw("b", 3)
+    s.withdraw("b")
     s.put("c", body())
 
 
@@ -259,7 +297,7 @@ def test_a_kill_between_swap_and_manifest_is_applied_by_the_retry(store, monkeyp
 
 def test_restart_serves_what_the_manifest_says(store):
     store.put("fees-a", body())
-    store.withdraw("fees-a", 2)
+    store.withdraw("fees-a")
     store.put("fees-b", body())
     fresh = Store(store.source, store.out)
     assert fresh.start().index_version == store.bundle.index_version
@@ -289,7 +327,7 @@ def test_the_lock_times_out_as_busy(store):
 def test_list_pages_ids_in_order_without_text(store):
     for i in range(3):
         store.put(f"fees-{i}", body())
-    store.withdraw("fees-1", 2)
+    store.withdraw("fees-1")
     docs, nxt = store.list()
     assert [d["id"] for d in docs] == ["fees-0", "fees-1", "fees-2"] and nxt is None
     assert docs[1]["state"] == "withdrawn" and all("text" not in d for d in docs)
@@ -299,7 +337,7 @@ def test_list_pages_ids_in_order_without_text(store):
 def test_list_cursor_when_more_than_a_page(store, monkeypatch):
     monkeypatch.setattr(ingest, "PAGE", 2)
     for i in range(5):
-        store.withdraw(f"fees-{i}", 1)
+        store.withdraw(f"fees-{i}")
     first, nxt = store.list()
     second, nxt2 = store.list(nxt)
     third, nxt3 = store.list(nxt2)
@@ -315,3 +353,37 @@ def test_the_source_lock_is_shared_with_the_cli_build(store):
         ingest.source_lock(store.source, wait=0.05),
     ):
         pass
+
+
+def test_list_filters_by_state_and_updated_since(store):
+    store.put("fees-a", body())
+    store.put("fees-b", body())
+    store.withdraw("fees-b")
+    assert [d["id"] for d in store.list(state="indexed")[0]] == ["fees-a"]
+    assert [d["id"] for d in store.list(state="withdrawn")[0]] == ["fees-b"]
+    assert store.list(since="2999-01-01T00:00:00")[0] == []
+    assert len(store.list(since="2000-01-01T00:00:00")[0]) == 2
+
+
+def test_state_carries_what_a_reconciler_needs_to_diff(store):
+    state, _ = store.put("fees-a", body(tags=["b", "a"], approved_by="x"))
+    keys = ("content_sha256", "record_sha256", "labels", "tags", "supersedes", "state",
+            "effective_date", "applied_index_version", "updated_at", "index_version")  # fmt: skip
+    assert all(key in state for key in keys)
+    assert state["tags"] == ["a", "b"] and state["content_sha256"] == body()["content_sha256"]
+
+
+def test_record_sha256_test_vector():
+    record = {
+        "id": "fees-cards-2026", "text": "# Card fees\n\nThe late payment fee is £12.\n",
+        "labels": ["public", "verified"], "effective_date": "2026-01-01", "tags": [],
+        "approved_by": "", "supersedes": [],
+    }  # fmt: skip
+    canonical = (
+        '{"effective_date":"2026-01-01","id":"fees-cards-2026","labels":["public","verified"],'
+        '"text":"# Card fees\\n\\nThe late payment fee is £12.\\n"}'
+    )
+    assert record_sha256(record) == hashlib.sha256(canonical.encode()).hexdigest()
+    assert record_sha256({k: v for k, v in record.items() if k not in ("tags", "approved_by")}) == (
+        record_sha256(record)
+    )

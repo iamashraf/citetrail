@@ -1,105 +1,45 @@
 """The provider API over HTTP: POST /v1/ground, GET /v1/capabilities, /healthz, /readyz.
 
+With a write token it also serves /v1/documents (ingest): PUT, DELETE and GET of one document, and
+a listing. Those routes take the write token and the write identity, never the read ones.
+
 Standard library only. No response or log line holds a question, a path or exception text.
 """
 
+import copy
 import hmac
 import json
 import ssl
 import sys
 import threading
 import time
-import unicodedata
-from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from citetrail import telemetry
+from citetrail import documents_api, telemetry
 from citetrail.bundle import concept_labels
 from citetrail.contract import KnowledgeBackend
+from citetrail.errors import Invalid, Unsupported
 from citetrail.ground import MAX_ITEMS, PROVIDER, ground, normalise
+from citetrail.ground_request import (
+    MAX_BODY_BYTES,
+    MAX_DEADLINE_MS,
+    MAX_QUERY_CHARS,
+    validate,
+)
+from citetrail.ingest import Store
 
 HOST = "127.0.0.1"
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
-MAX_QUERY_CHARS = 500
-MAX_BODY_BYTES = 16 * 1024
-MAX_DEADLINE_MS = 600_000  # a larger deadline (batch) is cut to this
-MAX_LABELS, MAX_LABEL_CHARS = 32, 64
 RETRY_MS = 1000
 RETRY = {"Retry-After": str(RETRY_MS // 1000)}  # on every 429 and 503
 UNAVAILABLE = {"error": "unavailable", "retry_after_ms": RETRY_MS}
 READY_TTL_S = 5.0  # how long a model reachability answer is reused
-FIELDS = {
-    "query", "labels", "deadline_ms", "as_of", "include_superseded", "max_items", "want_draft",
-    "tags",
-}  # fmt: skip
 ROUTES = {
     ("POST", "/v1/ground"): "ground",
     ("GET", "/v1/capabilities"): "capabilities",
     ("GET", "/healthz"): "healthz",
     ("GET", "/readyz"): "readyz",
 }
-
-
-class Invalid(Exception):
-    """The request breaks the contract. The argument is a fixed field name, never user text."""
-
-
-class Unsupported(Invalid):
-    """A field that would narrow the result and that this provider does not support (422)."""
-
-
-def _flag(body: dict, key: str) -> None:
-    if not isinstance(body.get(key, False), bool):
-        raise Invalid(key)
-
-
-def validate(body: object) -> dict:
-    """The request as the contract allows it, or Invalid. Labels come back deduplicated."""
-    if not isinstance(body, dict):
-        raise Invalid("body")
-    query = body.get("query")
-    if not isinstance(query, str) or len(query) > MAX_QUERY_CHARS:
-        raise Invalid("query")
-    try:
-        query.encode()  # a lone surrogate cannot be sent on
-    except UnicodeEncodeError:
-        raise Invalid("query") from None
-    # blanks, control and zero-width characters alone are not a question
-    if all(unicodedata.category(c)[0] in "ZC" for c in query):
-        raise Invalid("query")
-    labels = body.get("labels")
-    if (
-        not isinstance(labels, list)
-        or not 0 < len(labels) <= MAX_LABELS
-        or not all(isinstance(x, str) and x.strip() and len(x) <= MAX_LABEL_CHARS for x in labels)
-    ):
-        raise Invalid("labels")
-    deadline = body.get("deadline_ms")
-    if type(deadline) is not int or deadline <= 0:
-        raise Invalid("deadline_ms")
-    as_of = body.get("as_of")
-    if as_of is not None:
-        try:
-            if not isinstance(as_of, str) or len(as_of) != 10:
-                raise ValueError
-            date.fromisoformat(as_of)
-        except ValueError:
-            raise Invalid("as_of") from None
-    _flag(body, "include_superseded")
-    _flag(body, "want_draft")
-    items = body.get("max_items", 1)
-    if type(items) is not int or items < 1:  # a larger one is clamped in ground, not rejected
-        raise Invalid("max_items")
-    tags = body.get("tags", [])
-    if not isinstance(tags, list):
-        raise Invalid("tags")
-    if tags:  # no tags are declared: ignoring them would widen the result
-        raise Unsupported("tags")
-    return {
-        **{k: v for k, v in body.items() if k in FIELDS},  # unknown fields are ignored
-        "labels": sorted(set(labels)),
-        "deadline_ms": min(deadline, MAX_DEADLINE_MS),
-    }
 
 
 def tls_context(cert: str, key: str, client_ca: str) -> ssl.SSLContext:
@@ -121,7 +61,9 @@ def san_allowed(cert: dict, allowed) -> bool:
     return any(kind == "URI" and value in allowed for kind, value in cert.get("subjectAltName", ()))
 
 
-def capabilities(backend: KnowledgeBackend, max_concurrency: int) -> dict:
+def capabilities(
+    backend: KnowledgeBackend, max_concurrency: int, store: Store | None = None
+) -> dict:
     concepts = backend.bundle.concepts.values()
     return {
         "contract": "0.2",
@@ -175,9 +117,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.server.tls:  # the handshake runs here, in the request thread: a stalled peer
             self.request.settimeout(self.timeout)  # cannot block accept, and a failure never
             self.request.do_handshake()  # reaches a route
-            if self.server.client_sans and not san_allowed(
-                self.request.getpeercert() or {}, self.server.client_sans
-            ):
+            self.peer_cert = self.request.getpeercert() or {}  # the routes check it again
+            known = self.server.client_sans + self.server.write_sans
+            if self.server.client_sans and not san_allowed(self.peer_cert, known):
                 raise IdentityRefused  # handle_error logs the fixed code; the socket just closes
         super().setup()
 
@@ -195,21 +137,32 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         return status
 
+    def bearer_ok(self, token: str) -> bool:
+        scheme, _, given = self.headers.get("Authorization", "").partition(" ")
+        return scheme.lower() == "bearer" and hmac.compare_digest(given.encode(), token.encode())
+
     def _authorised(self) -> bool:
         token = self.server.token
         if token is None:  # --insecure-localhost: refuse a foreign Host (DNS rebinding)
             port = self.server.server_address[1]
             return self.headers.get("Host") in (f"{HOST}:{port}", f"localhost:{port}")
-        scheme, _, given = self.headers.get("Authorization", "").partition(" ")
-        return scheme.lower() == "bearer" and hmac.compare_digest(given.encode(), token.encode())
+        return self.bearer_ok(token)
 
-    def _read_json(self) -> object:
+    def _sans_ok(self, sans: tuple[str, ...]) -> bool:
+        """Per-route client identity. No list means any cert the CA signed (the CLI warns)."""
+        return not (self.server.tls and sans) or san_allowed(self.peer_cert, sans)
+
+    def identity_ok(self) -> bool:
+        """The write identity, for the document routes."""
+        return self._sans_ok(self.server.write_sans)
+
+    def _read_json(self, limit: int = MAX_BODY_BYTES) -> object:
         if self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
             raise Invalid("content_type")
         length = self.headers.get("Content-Length", "")
         if not length.isdigit():
             raise Invalid("body")
-        if int(length) > MAX_BODY_BYTES:
+        if int(length) > limit:
             raise Invalid("too_large")
         try:
             return json.loads(self.rfile.read(int(length)))
@@ -236,7 +189,11 @@ class Handler(BaseHTTPRequestHandler):
             self.server.slots.release()
 
     def _route(self) -> int:
-        path = self.path.split("?")[0]
+        path, _, query = self.path.partition("?")
+        if path == documents_api.PREFIX or path.startswith(documents_api.PREFIX + "/"):
+            return documents_api.serve(
+                self, self.server.store, self.server.write_token, path, query
+            )
         allowed = [m for m, p in ROUTES if p == path]
         if not allowed:
             return self._send(404, {"error": "not_found"})
@@ -244,6 +201,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(405, {"error": "method_not_allowed"}, {"Allow": allowed[0]})
         if path.startswith("/v1/") and not self._authorised():
             return self._send(401, {"error": "unauthorized"}, {"WWW-Authenticate": "Bearer"})
+        if path.startswith("/v1/") and not self._sans_ok(self.server.client_sans):
+            return self._send(403, {"error": "forbidden"})  # a write-only identity cannot read
         match ROUTES[self.command, path]:
             case "ground":
                 return self._ground()
@@ -262,6 +221,7 @@ class Handler(BaseHTTPRequestHandler):
         with telemetry.continued(
             self.headers.get("traceparent"), self.headers.get("tracestate")
         ) as trace_id:
+            self.trace_id = trace_id
             try:
                 status = self._route()
             except Exception:  # a bug must not drop the connection without a body
@@ -278,6 +238,23 @@ class Handler(BaseHTTPRequestHandler):
 class _Server(ThreadingHTTPServer):
     tls: ssl.SSLContext | None = None
     client_sans: tuple[str, ...] = ()
+    write_sans: tuple[str, ...] = ()
+    store: Store | None = None
+
+    # backend and capabilities change together in one assignment, so a request never reads a
+    # new index_version beside an old bundle
+    @property
+    def backend(self) -> KnowledgeBackend:
+        return self._live[0]
+
+    @property
+    def capabilities(self) -> dict:
+        return self._live[1]
+
+    def swap(self, bundle) -> None:
+        backend = copy.copy(self.backend)  # same model and settings, the new bundle
+        backend.bundle = bundle
+        self._live = (backend, capabilities(backend, self.max_concurrency, self.store))
 
     def get_request(self):
         conn, addr = self.socket.accept()
@@ -298,16 +275,29 @@ def make_server(
     max_concurrency: int = 2,
     tls: ssl.SSLContext | None = None,
     client_sans: tuple[str, ...] = (),
+    write_token: str | None = None,
+    write_sans: tuple[str, ...] = (),
+    store: Store | None = None,
 ) -> ThreadingHTTPServer:
-    """No token is allowed only on a loopback address, and never with TLS (the second factor)."""
+    """No token is allowed only on a loopback address, and never with TLS (the second factor).
+
+    A write token turns ingest on: it needs a store, and it must differ from the read token.
+    """
     if tls is not None and token is None:
         raise ValueError("mutual TLS needs a bearer token as the second factor")
     if token is None and host not in LOOPBACK:
         raise ValueError("a server without a token may only listen on a loopback address")
+    if write_token is not None and (store is None or write_token == token or not write_token):
+        raise ValueError("ingest needs a store and a write token that differs from the read token")
+    if write_token is None and (store is not None or write_sans):
+        raise ValueError("a store or write identity without a write token")
     server = _Server((host, port), Handler)
-    server.tls, server.client_sans = tls, tuple(client_sans)
-    server.backend, server.token = backend, token
+    server.tls, server.client_sans, server.write_sans = tls, tuple(client_sans), tuple(write_sans)
+    server.token, server.write_token, server.max_concurrency = token, write_token, max_concurrency
+    server.store = store
+    server._live = (backend, capabilities(backend, max_concurrency, store))
+    if store is not None:
+        store.on_change = server.swap  # inside the writer lock: swaps arrive in write order
     server.slots = threading.BoundedSemaphore(max_concurrency)
-    server.capabilities = capabilities(backend, max_concurrency)
     server.clock, server.ready_lock, server.ready_cache = time.monotonic, threading.Lock(), None
     return server

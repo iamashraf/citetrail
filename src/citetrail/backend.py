@@ -187,6 +187,8 @@ class OKFBackend:
         start = concept and edition_date(concept)
         # with as_of, an edition not yet effective on that date does not exist for this call
         hidden = bool(as_of and (start is None or start > as_of))
+        # without as_of, an edition dated after today is not current either
+        hidden = hidden or bool(start and start > (self.today or date.today()))
         if not concept or not self._visible(concept, labels) or hidden:
             trace.append(f"could not open {target}")
             return f"No such file: {target}"
