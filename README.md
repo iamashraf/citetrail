@@ -20,12 +20,13 @@ all their labels are in the request. Superseded editions stay hidden unless the 
 
 ```
 export CITETRAIL_TOKEN=$(openssl rand -hex 16)
-uv run citetrail serve --port 8765 --tls-cert server.crt --tls-key server.key --tls-client-ca ca.crt
+uv run citetrail serve --port 8765 --tls-cert server.crt --tls-key server.key --tls-client-ca ca.crt \
+  --tls-client-san spiffe://example.org/ns/synapse/sa/host
 curl -s --cacert ca.crt --cert client.crt --key client.key -H "Authorization: Bearer $CITETRAIL_TOKEN" \
   -H "Content-Type: application/json" -d @examples/ground_request.json https://127.0.0.1:8765/v1/ground
 ```
 
-The server needs mutual TLS (TLS 1.2 or newer) and the bearer token together. A client without a certificate from `--tls-client-ca` fails the handshake, on `/healthz` and `/readyz` too. `serve` exits 2 unless all three `--tls-*` flags and the token are set. `--insecure-localhost` serves plain HTTP on a loopback host for development and prints a warning. `hostkit.client.GroundClient` takes `ssl_context=` or `cert_files=(cert, key, ca)`.
+The server needs mutual TLS (TLS 1.2 or newer) and the bearer token together. A client without a certificate from `--tls-client-ca` fails the handshake, on `/healthz` and `/readyz` too. `serve` exits 2 unless all three `--tls-*` flags and the token are set. `--tls-client-san URI` (repeatable) also requires the client cert to carry a URI SAN equal to one of the values. The match is exact: no case folding, wildcard or prefix. A cert with another URI, no URI SAN or the URI only in the CN is closed without a response, and the log holds only `connection failed: IdentityRefused`. Without `--tls-client-san` any cert from the client CA is accepted and the server prints a startup warning. `--insecure-localhost` serves plain HTTP on a loopback host for development and prints a warning. `hostkit.client.GroundClient` takes `ssl_context=` or `cert_files=(cert, key, ca)`.
 
 Also `GET /v1/capabilities`, `/healthz`, `/readyz`. A model failure is a fixed 503, never `none`.
 

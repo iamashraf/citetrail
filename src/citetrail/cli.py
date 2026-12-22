@@ -50,6 +50,10 @@ def serve(
     tls_cert: Annotated[Path | None, typer.Option(help="server certificate (PEM)")] = None,
     tls_key: Annotated[Path | None, typer.Option(help="server private key (PEM)")] = None,
     tls_client_ca: Annotated[Path | None, typer.Option(help="CA that signs client certs")] = None,
+    tls_client_san: Annotated[
+        list[str] | None,
+        typer.Option(help="allowed client URI SAN, exact match, repeatable"),
+    ] = None,
     insecure_localhost: Annotated[bool, typer.Option(help="dev only: plain HTTP")] = False,
 ):
     """Serve the provider API over mutual TLS. The bearer token comes from CITETRAIL_TOKEN."""
@@ -62,7 +66,7 @@ def serve(
     files = {"--tls-cert": tls_cert, "--tls-key": tls_key, "--tls-client-ca": tls_client_ca}
     context = None
     if insecure_localhost:
-        if any(files.values()):
+        if any(files.values()) or tls_client_san:
             refuse("--insecure-localhost cannot be combined with --tls-* flags")
         if host not in webserver.LOOPBACK:
             refuse("--insecure-localhost may only listen on a loopback address")
@@ -80,9 +84,16 @@ def serve(
             context = webserver.tls_context(tls_cert, tls_key, tls_client_ca)
         except OSError, ssl.SSLError:
             refuse("cannot load --tls-cert, --tls-key and --tls-client-ca: check the files")
+        if not tls_client_san:
+            typer.echo(
+                "WARNING: no --tls-client-san: any client identity from the client CA is accepted.",
+                err=True,
+            )
     try:
         backend = load_backend(config)
-        server = webserver.make_server(backend, token, host, port, max_concurrency, context)
+        server = webserver.make_server(
+            backend, token, host, port, max_concurrency, context, tuple(tls_client_san or ())
+        )
     except ValueError as err:
         refuse(str(err))
     scheme = "https" if context else "http"

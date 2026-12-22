@@ -35,6 +35,9 @@ def main(argv=None) -> int:
     ap.add_argument("--tls-cert", type=Path)
     ap.add_argument("--tls-key", type=Path)
     ap.add_argument("--tls-client-ca", type=Path)
+    ap.add_argument(
+        "--tls-client-san", action="append", default=[], help="allowed client URI SAN, repeatable"
+    )
     args = ap.parse_args(argv)
     tls_files = [args.tls_cert, args.tls_key, args.tls_client_ca]
     if any(tls_files) and not all(tls_files):
@@ -42,7 +45,7 @@ def main(argv=None) -> int:
             "refusing to start: --tls-cert, --tls-key, --tls-client-ca go together", file=sys.stderr
         )
         return 2
-    if all(tls_files) and args.insecure_localhost:
+    if (all(tls_files) or args.tls_client_san) and args.insecure_localhost:
         print(
             "refusing to start: --insecure-localhost cannot be combined with --tls-*",
             file=sys.stderr,
@@ -60,6 +63,11 @@ def main(argv=None) -> int:
         print("refusing to start: cannot load the TLS files, check them", file=sys.stderr)
         return 2
 
+    if context and not args.tls_client_san:
+        print(
+            "WARNING: no --tls-client-san: any client identity from the client CA is accepted.",
+            file=sys.stderr,
+        )
     token = (
         args.token_file.read_text().strip()
         if args.token_file
@@ -76,7 +84,15 @@ def main(argv=None) -> int:
     out = args.bundle or Path(tempfile.mkdtemp(prefix="citetrail-scripted-")) / "bundle"
     build(ROOT / "corpus/synapse-docs", out)
     backend = OKFBackend(Bundle(out), Model(SCRIPT))
-    server = make_server(backend, token, args.host, args.port, args.max_concurrency, tls=context)
+    server = make_server(
+        backend,
+        token,
+        args.host,
+        args.port,
+        args.max_concurrency,
+        tls=context,
+        client_sans=tuple(args.tls_client_san),
+    )
     print(f"{'https' if context else 'http'}://{args.host}:{server.server_address[1]}", flush=True)
     print("SCRIPTED MODEL: answers are canned, not real", flush=True)
     with contextlib.suppress(KeyboardInterrupt):

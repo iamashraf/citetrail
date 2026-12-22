@@ -103,6 +103,15 @@ def tls_context(cert: str, key: str, client_ca: str) -> ssl.SSLContext:
     return ctx
 
 
+class IdentityRefused(Exception):
+    """The client cert is valid but its URI SAN is not allowed. Fixed name, no cert detail."""
+
+
+def san_allowed(cert: dict, allowed) -> bool:
+    """True if the cert's subjectAltName holds a URI equal to an allowed value. Exact match only."""
+    return any(kind == "URI" and value in allowed for kind, value in cert.get("subjectAltName", ()))
+
+
 def capabilities(backend: KnowledgeBackend, max_concurrency: int) -> dict:
     concepts = backend.bundle.concepts.values()
     return {
@@ -157,6 +166,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.server.tls:  # the handshake runs here, in the request thread: a stalled peer
             self.request.settimeout(self.timeout)  # cannot block accept, and a failure never
             self.request.do_handshake()  # reaches a route
+            if self.server.client_sans and not san_allowed(
+                self.request.getpeercert() or {}, self.server.client_sans
+            ):
+                raise IdentityRefused  # handle_error logs the fixed code; the socket just closes
         super().setup()
 
     def log_message(self, format, *args):  # noqa: A002
@@ -241,6 +254,7 @@ class Handler(BaseHTTPRequestHandler):
 
 class _Server(ThreadingHTTPServer):
     tls: ssl.SSLContext | None = None
+    client_sans: tuple[str, ...] = ()
 
     def get_request(self):
         conn, addr = self.socket.accept()
@@ -260,6 +274,7 @@ def make_server(
     port: int = 0,
     max_concurrency: int = 2,
     tls: ssl.SSLContext | None = None,
+    client_sans: tuple[str, ...] = (),
 ) -> ThreadingHTTPServer:
     """No token is allowed only on a loopback address, and never with TLS (the second factor)."""
     if tls is not None and token is None:
@@ -267,7 +282,7 @@ def make_server(
     if token is None and host not in LOOPBACK:
         raise ValueError("a server without a token may only listen on a loopback address")
     server = _Server((host, port), Handler)
-    server.tls = tls
+    server.tls, server.client_sans = tls, tuple(client_sans)
     server.backend, server.token = backend, token
     server.slots = threading.BoundedSemaphore(max_concurrency)
     server.capabilities = capabilities(backend, max_concurrency)

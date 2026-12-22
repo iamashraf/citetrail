@@ -10,7 +10,7 @@ import pytest
 
 from citetrail.backend import OKFBackend
 from citetrail.bundle import Bundle
-from citetrail.server import Handler, make_server, tls_context
+from citetrail.server import Handler, make_server, san_allowed, tls_context
 from test_server import GOOD, TOKEN, Model
 
 HEADERS = {"Authorization": f"Bearer {TOKEN}"}
@@ -46,7 +46,7 @@ class Mtls:
 def mtls(make_bundle, pki):
     started = []
 
-    def start(server_cert=None):
+    def start(server_cert=None, client_sans=()):
         hits = []
 
         class Counting(Handler):
@@ -55,7 +55,9 @@ def mtls(make_bundle, pki):
                 return super()._route()
 
         ctx = tls_context((server_cert or pki.server).crt, (server_cert or pki.server).key, pki.ca)
-        server = make_server(OKFBackend(Bundle(make_bundle()), Model()), TOKEN, tls=ctx)
+        server = make_server(
+            OKFBackend(Bundle(make_bundle()), Model()), TOKEN, tls=ctx, client_sans=client_sans
+        )
         server.RequestHandlerClass = Counting
         threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
         started.append(server)
@@ -183,3 +185,76 @@ def test_nothing_secret_reaches_the_log(mtls, pki, capsys):
     assert "GET /healthz 200" in err and "connection failed" in err
     assert TOKEN not in err and "PRIVATE KEY" not in err and "BEGIN" not in err
     assert pki.client.key not in err and pki.server.key not in err
+
+
+# --- allowed client identity (URI SAN) -------------------------------------------------------
+
+ID_A, ID_B = "spiffe://example.org/ns/synapse/sa/a", "spiffe://example.org/ns/synapse/sa/b"
+
+
+def refused(m, cert):
+    with pytest.raises(httpx.TransportError):
+        m.get("/healthz", cert=cert)
+    with pytest.raises(httpx.TransportError):
+        m.post(cert=cert)
+    assert m.hits == []
+
+
+def test_san_allowed_matches_a_uri_exactly():
+    cert = {"subjectAltName": (("DNS", "localhost"), ("URI", ID_A))}
+    assert san_allowed(cert, (ID_A,))
+    assert san_allowed(cert, (ID_B, ID_A))
+    assert not san_allowed(cert, (ID_B,))
+    assert not san_allowed(cert, ())  # empty list allows nothing
+    assert not san_allowed({}, (ID_A,))
+    assert not san_allowed({"subjectAltName": (("DNS", ID_A),)}, (ID_A,))  # not a URI entry
+    for near in (ID_A.upper(), ID_A + "/", ID_A[:-1], ID_A + "x"):
+        assert not san_allowed(cert, (near,))
+
+
+def test_an_allowed_uri_is_served(mtls, pki):
+    m = mtls(client_sans=(ID_A,))
+    cert = pki.client_with("id-a", uri=ID_A)
+    assert m.get("/healthz", cert=cert).status_code == 200
+    assert m.post(cert=cert).status_code == 200
+
+
+def test_two_allowed_values_both_pass(mtls, pki):
+    m = mtls(client_sans=(ID_A, ID_B))
+    for name, uri in (("two-a", ID_A), ("two-b", ID_B)):
+        assert m.get("/healthz", cert=pki.client_with(name, uri=uri)).status_code == 200
+
+
+def test_another_uri_under_the_same_ca_is_refused(mtls, pki):
+    m = mtls(client_sans=(ID_A,))
+    refused(m, pki.client_with("id-b", uri=ID_B))
+
+
+def test_a_cert_without_a_uri_san_is_refused(mtls, pki):
+    m = mtls(client_sans=(ID_A,))
+    refused(m, pki.client)  # DNS and IP SAN only
+
+
+def test_the_right_uri_in_the_cn_only_is_refused(mtls, pki):
+    m = mtls(client_sans=(ID_A,))
+    refused(m, pki.client_with("cn-only", cn=ID_A))
+
+
+@pytest.mark.parametrize("variant", ["upper", "slash"])
+def test_case_and_trailing_slash_variants_are_refused(mtls, pki, variant):
+    m = mtls(client_sans=(ID_A,))
+    uri = ID_A.upper() if variant == "upper" else ID_A + "/"
+    refused(m, pki.client_with(f"var-{variant}", uri=uri))
+
+
+def test_no_allow_list_keeps_accepting_any_cert_from_the_ca(mtls, pki):
+    m = mtls()
+    assert m.get("/healthz", cert=pki.client_with("any", uri=ID_B)).status_code == 200
+
+
+def test_a_refused_identity_logs_only_a_fixed_code(mtls, pki, capsys):
+    m = mtls(client_sans=(ID_A,))
+    refused(m, pki.client_with("log-b", uri=ID_B))
+    err = capsys.readouterr().err
+    assert "connection failed: IdentityRefused" in err
+    assert ID_B not in err and TOKEN not in err and "spiffe" not in err

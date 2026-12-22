@@ -32,11 +32,20 @@ class Authority:
         )  # fmt: skip
         self.ca = str(root / f"{name}.crt")
 
-    def issue(self, name: str, *, server: bool, expired: bool = False) -> Cert:
+    def issue(
+        self,
+        name: str,
+        *,
+        server: bool,
+        expired: bool = False,
+        uri: str | None = None,
+        cn: str | None = None,
+    ) -> Cert:
         usage = "serverAuth" if server else "clientAuth"
         # key identifiers: a strict verifier (ssl.create_default_context) wants them
+        san = f"subjectAltName=URI:{uri}" if uri else SAN
         ext = "\n".join(
-            [SAN, f"extendedKeyUsage={usage}"]
+            [san, f"extendedKeyUsage={usage}"]
             + ["authorityKeyIdentifier=keyid", "subjectKeyIdentifier=hash"]
         )
         (self.root / f"{name}.ext").write_text(ext)
@@ -45,7 +54,8 @@ class Authority:
             if expired
             else ["-days", "1"]
         )
-        _run("req", *EC, "-keyout", f"{name}.key", "-out", f"{name}.csr", "-subj", f"/CN={name}",
+        subj = "/CN=" + (cn or name).replace("/", "\\/")  # openssl: a slash in a value is escaped
+        _run("req", *EC, "-keyout", f"{name}.key", "-out", f"{name}.csr", "-subj", subj,
              cwd=self.root)  # fmt: skip
         _run(
             "x509", "-req", "-in", f"{name}.csr", "-CA", f"{self.name}.crt",
@@ -68,6 +78,11 @@ class Pki:
     other_server: Cert  # valid, but signed by other_ca
     expired_client: Cert  # signed by ca, expired in 2020
     root: Path
+    good: Authority
+
+    def client_with(self, name: str, *, uri: str | None = None, cn: str | None = None) -> Cert:
+        """A client cert signed by ca: URI SAN `uri` (else the DNS/IP SAN), subject CN `cn`."""
+        return self.good.issue(name, server=False, uri=uri, cn=cn)
 
 
 def make_pki(root: Path) -> Pki:
@@ -81,4 +96,5 @@ def make_pki(root: Path) -> Pki:
         other_server=other.issue("stranger-server", server=True),
         expired_client=good.issue("expired", server=False, expired=True),
         root=root,
+        good=good,
     )
