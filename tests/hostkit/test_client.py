@@ -304,6 +304,18 @@ def test_int_request_is_minimal_sorted_and_deduplicated(fake):
     ]
 
 
+def test_int_undeclared_tags_are_not_sent_once_capabilities_are_known(fake):
+    c = client(fake)
+    c.capabilities = {"tags": ["fees"]}
+    ground(c, tags=["fees", "loans"])
+    c.capabilities = {"tags": []}
+    ground(c, tags=["fees"])
+    c.capabilities = {}  # no declared tags at all
+    ground(c, tags=["fees"])
+    assert fake.requests[0]["tags"] == ["fees"]
+    assert "tags" not in fake.requests[1] and "tags" not in fake.requests[2]
+
+
 def test_int_optional_fields_are_sent_only_when_set(fake):
     ground(client(fake), as_of=datetime.date(2025, 6, 1), include_superseded=True, tags=["fees"])
     r = fake.requests[0]

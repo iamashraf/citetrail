@@ -239,6 +239,9 @@ class GroundClient:
             request["as_of"] = as_of if isinstance(as_of, str) else as_of.isoformat()
         if include_superseded:
             request["include_superseded"] = True
+        if self.capabilities is not None:  # tags must be ones the provider declares
+            declared = self.capabilities.get("tags")
+            tags = [t for t in tags or () if isinstance(declared, list) and t in declared]
         if tags:
             request["tags"] = list(tags)
         allow_old = include_superseded or as_of is not None

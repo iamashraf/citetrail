@@ -132,6 +132,12 @@ def test_e2e_citetrail_422_is_a_rejection(ct):
     assert err.value.status == 422
 
 
+def test_e2e_a_scoped_request_does_not_make_citetrail_reject_it(ct):
+    router = Router([{"name": "citetrail", "client": client(ct), "role": "primary"}])
+    r = router.ground(PUBLIC_Q, ["public"], 10_000, tags=["fees"])  # citetrail declares no tags
+    assert r.status == "found"
+
+
 def test_e2e_register_reads_the_real_capabilities(ct):
     caps = client(ct).register()
     assert caps["contract"] == "0.1" and caps["provenance"] == "quotable"
