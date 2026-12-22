@@ -1,0 +1,7 @@
+{
+  "query": "What is the late payment fee on a credit card?",
+  "labels": [
+    "public"
+  ],
+  "deadline_ms": 5000
+}

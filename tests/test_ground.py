@@ -1,16 +1,18 @@
 import hashlib
 import json
+from pathlib import Path
 
 import pytest
 
 from citetrail.backend import OKFBackend
-from citetrail.bundle import Bundle
+from citetrail.bundle import Bundle, build
 from citetrail.contract import KnowledgeUnavailable
 from citetrail.ground import REASONS, ground, normalise
 from conftest import Scripted, opened, said
 
 CARDS, OLD, OLDER = "/docs/fees-cards.md", "/docs/fees-cards-2025.md", "/docs/fees-cards-2024.md"
 DECLINE = {"action": "decline"}
+REQ = {"query": "q", "labels": ["public"], "deadline_ms": 5000}
 
 
 def call(backend_for, *replies, labels=("public",), llm=None, **extra):
@@ -289,3 +291,38 @@ def test_edge_question_length_limit(backend_for):
     assert r["reason"] == "input_too_long" and llm.shown == []
     r, _ = call(backend_for, opened(CARDS), said("£12", CARDS), query="x" * 500)
     assert r["status"] == "found"
+
+
+# --- integration: the real Synapse corpus, built the way production builds it ---------------
+
+
+@pytest.fixture(scope="module")
+def synapse(tmp_path_factory):
+    out = tmp_path_factory.mktemp("s") / "bundle"
+    build(Path(__file__).parents[1] / "corpus/synapse-docs", out)
+    return Bundle(out)
+
+
+def test_int_synapse_has_two_verified_only_docs_that_public_never_reaches(synapse):
+    hidden = {
+        "/products/offers-existing-customer-loan-rates.md": "16.9%",
+        "/products/premier-upgrade-criteria.md": "premier",
+    }
+    for path in hidden:
+        llm = Scripted(opened(path), said("x", path), opened(path))
+        r = ground(OKFBackend(synapse, llm), {**REQ, "labels": ["public"]})
+        assert r["status"] == "none" and r["evidence"] == []
+        assert all("Existing customer loan offers" not in s for s in llm.shown)
+    path = next(iter(hidden))
+    both = Scripted(opened(path), said("see it", path))
+    r = ground(OKFBackend(synapse, both), {**REQ, "labels": ["public", "verified"]})
+    assert [e["labels"] for e in r["evidence"]] == [["verified"]]  # the label unlocks it
+
+
+def test_int_synapse_labels_are_public_and_verified_and_nothing_else(synapse):
+    from citetrail.bundle import concept_labels
+
+    assert {frozenset(concept_labels(c)) for c in synapse.concepts.values()} == {
+        frozenset({"public"}),
+        frozenset({"verified"}),
+    }
