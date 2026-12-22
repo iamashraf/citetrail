@@ -14,6 +14,7 @@ from citetrail import ingest
 from citetrail import server as webserver
 from citetrail.backend import load_backend, load_config
 from citetrail.contract import KnowledgeUnavailable
+from citetrail.generations import bundle_lock
 from citetrail.llm import OllamaClient
 
 app = typer.Typer(no_args_is_help=True)
@@ -26,7 +27,7 @@ Verified = Annotated[bool, typer.Option(help="include existing-customer document
 def build(source: Path = Path("corpus/synapse-docs"), config: Config = CONFIG):
     """Turn the documents into an OKF bundle."""
     out = config.parent / load_config(config)["bundle"]
-    with ingest.source_lock(source):  # a serving process that ingests holds the same lock
+    with bundle_lock(out):  # a serving process that ingests holds the same lock
         typer.echo(f"{okf.build(source, out)} concepts written to {out}")
 
 

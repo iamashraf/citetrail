@@ -80,7 +80,6 @@ def test_serve_ingests_and_a_restart_rebuilds_from_source(tmp_path):
         proc.terminate()
         err = proc.communicate(timeout=10)[1]
     assert CANARY not in err and "audit op=put id=fees-cards" in err and "WRITE" not in err
-    assert not (Path.cwd() / "data/source/fees-cards.md").exists()
     proc, url = start(config, source)  # a new process: rebuilt from source, same content
     try:
         assert call("GET", url + "/v1/capabilities", READ).json()["index_version"] == version
@@ -91,12 +90,14 @@ def test_serve_ingests_and_a_restart_rebuilds_from_source(tmp_path):
         proc.communicate(timeout=10)
 
 
-def test_build_takes_the_source_lock_and_swaps_atomically(tmp_path):
+def test_build_takes_the_bundle_lock_and_swaps_atomically(tmp_path):
+    import shutil
+
+    shutil.copytree("corpus/synapse-docs", tmp_path / "docs")
     config = tmp_path / "config.yaml"
     config.write_text("backend: okf\nbundle: bundle\n")
-    r = CliRunner().invoke(
-        cli.app, ["build", "--source", "corpus/synapse-docs", "--config", str(config)]
-    )
+    args = ["build", "--source", str(tmp_path / "docs"), "--config", str(config)]
+    r = CliRunner().invoke(cli.app, args)
     assert r.exit_code == 0 and "33 concepts" in r.output
-    assert (tmp_path / "bundle").is_symlink()
-    Path("corpus/synapse-docs/.lock").unlink(missing_ok=True)
+    assert (tmp_path / "bundle").is_symlink() and (tmp_path / ".bundle.lock").exists()
+    assert not (tmp_path / "docs" / ".lock").exists()

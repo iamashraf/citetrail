@@ -5,5 +5,5 @@ __pycache__/
 /reports/
 /graphify-out/
 /.claude/
-/data/source/
-.lock
+/data/source*
+/.bundle.lock

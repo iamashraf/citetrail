@@ -1,22 +1,20 @@
 """The ingest store: documents in a source dir, a manifest of what the live bundle holds.
 
-One writer at a time (a flock on source/.lock, shared with the CLI build). A write is checked in a
-staging copy first, then the source files are replaced, the bundle is rebuilt and swapped, and last
-the manifest is written. A crash anywhere leaves the old bundle loadable, and a retry of the same
-write applies, because the manifest only moves after the swap. Nothing here logs or raises text.
+The source is a symlink to a generation dir that holds the *.md files and manifest.json. A write
+builds the next generation beside it, renders and load-checks the bundle from it, and then commits
+with ONE symlink rename (plus a directory fsync). The files and the manifest therefore always
+agree, whatever kills the process: before the commit the old generation is the truth, after it the
+new one is, and start() finishes the bundle swap from whichever it finds. One writer at a time
+(a flock beside the bundle, shared with citetrail build). Nothing here logs or raises text.
 
 A withdrawn id is final: a tombstone, never reused. An edition is one PUT with supersedes: the new
-document is applied and the old ones are tombstoned in the same swap, under one index_version.
+document is applied and the old ones are tombstoned in one commit, under one index_version.
 """
 
-import fcntl
+import contextlib
 import json
-import os
 import shutil
-import tempfile
-import time
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -24,6 +22,7 @@ import yaml
 
 from citetrail import bundle as okf
 from citetrail.bundle import RESERVED, Bundle, InvalidDocument, check_id
+from citetrail.generations import Generations, bundle_lock, fsync_dir, write_file
 from citetrail.ingest_record import (
     BODY_SLACK,
     MAX_DOCUMENT_BYTES,
@@ -38,35 +37,6 @@ from citetrail.ingest_record import (
 WAIT_S = 10.0  # how long a write waits for the lock before 503 busy
 PAGE = 100
 REASONS = ("withdrawn", "unrouted")
-
-
-@contextmanager
-def source_lock(source: Path, wait: float | None = None) -> Iterator[None]:
-    """Exclusive flock on source/.lock. wait=None blocks. A timeout raises Rejected 503 busy."""
-    source.mkdir(parents=True, exist_ok=True)
-    with open(source / ".lock", "a") as handle:
-        deadline = None if wait is None else time.monotonic() + wait
-        while True:
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX | (0 if deadline is None else fcntl.LOCK_NB))
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise Rejected(503, "busy") from None
-                time.sleep(0.01)
-        try:
-            yield
-        finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
-
-
-def _atomic_write(path: Path, data: bytes) -> None:
-    tmp = path.with_name(f".{path.name}.tmp")  # not *.md, so a build never reads it
-    with open(tmp, "wb") as handle:
-        handle.write(data)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp, path)
 
 
 def _stamp() -> str:
@@ -93,11 +63,15 @@ class Store:
         wait: float = WAIT_S,
     ):
         self.source, self.out = source, out
+        self.gens = Generations(source)
         self.allowed = allowed_labels
         self.max_bytes, self.max_documents, self.wait = max_document_bytes, max_documents, wait
-        self.manifest_path = source / "manifest.json"
         self.bundle: Bundle | None = None
         self.on_change: Callable[[Bundle], None] | None = None  # runs inside the writer lock
+
+    @property
+    def manifest_path(self) -> Path:
+        return self.source / "manifest.json"
 
     @property
     def max_body(self) -> int:
@@ -111,11 +85,8 @@ class Store:
         except FileNotFoundError:
             return {}
 
-    def _save(self, manifest: dict) -> None:
-        _atomic_write(self.manifest_path, json.dumps(manifest, sort_keys=True).encode())
-
     def _stems(self) -> set[str]:
-        return {p.stem for p in self.source.glob("*.md") if p.stem not in RESERVED}
+        return {p.stem for p in self.source.glob("*.md") if p.stem.lower() not in RESERVED}
 
     def _state(self, doc_id: str, entry: dict) -> dict:
         return {"id": doc_id, **entry, "index_version": self.bundle.index_version}
@@ -136,67 +107,73 @@ class Store:
         page = ids[:PAGE]
         return [self._state(i, manifest[i]) for i in page], (page[-1] if len(ids) > PAGE else None)
 
-    # -- writes -----------------------------------------------------------------------------
+    def _transact(
+        self,
+        changes: dict[str, str | None],
+        manifest: dict,
+        edit: Callable[[dict, str], None],
+        dry_run: bool = False,
+    ) -> None:
+        """Stage, render and load-check, then commit once and publish the bundle.
 
-    def start(self) -> Bundle:
-        """Rebuild from source: a crash between a source write and the swap is applied here."""
-        with source_lock(self.source):
-            okf.sweep(self.out)
-            okf.build(self.source, self.out)
-            self.bundle = Bundle(self.out)
-        return self.bundle
-
-    def _dry_run(self, changes: dict[str, str | None]) -> None:
-        """Build the corpus with these changes in a scratch copy. Nothing live is touched."""
-        with tempfile.TemporaryDirectory(dir=self.out.parent, prefix=f"{self.out.name}.tmp-") as t:
-            staging = Path(t) / "source"
-            staging.mkdir()
-            for file in self.source.glob("*.md"):
-                try:
-                    os.link(file, staging / file.name)  # files are replaced, never edited in place
-                except OSError:
-                    shutil.copyfile(file, staging / file.name)
-            for name, text in changes.items():
-                (staging / f"{name}.md").unlink(missing_ok=True)
-                if text is not None:
-                    (staging / f"{name}.md").write_bytes(text.encode())
+        edit(manifest, version) changes the manifest once the new index_version is known. A dry
+        run stops after the load check. Any failure leaves the old generation and bundle.
+        """
+        previous = self.source.resolve()
+        gen = self.gens.stage(changes)
+        final, created, committed = None, False, False
+        try:
             try:
-                okf.dry_build(staging, Path(t) / "bundle")
+                final, created, _ = okf.prepare(gen, self.out)
+                fresh = Bundle(final)
             except ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError:
                 raise invalid("text") from None
+            if not dry_run:
+                edit(manifest, fresh.index_version)
+                write_file(gen / "manifest.json", json.dumps(manifest, sort_keys=True).encode())
+                fsync_dir(gen)
+                self.gens.commit(gen)
+                committed = True
+                okf.publish(self.out, final)
+                self.bundle = fresh
+        except BaseException:
+            if committed:
+                with contextlib.suppress(OSError):  # a restart finishes it from the new generation
+                    self.gens.commit(previous)
+            self._discard(gen, final if created else None)
+            raise
+        if dry_run:
+            self._discard(gen, final if created else None)
+            return
+        shutil.rmtree(previous, ignore_errors=True)  # the old text is gone from disk
+        self._changed()
+
+    @staticmethod
+    def _discard(gen: Path, version_dir: Path | None) -> None:
+        shutil.rmtree(gen, ignore_errors=True)
+        if version_dir is not None:
+            shutil.rmtree(version_dir, ignore_errors=True)
 
     def _changed(self) -> None:
         if self.on_change:
             self.on_change(self.bundle)
 
-    def _swap(self, changes: dict[str, str | None]) -> None:
-        """Write or delete (None) source files, rebuild and swap. Undo every file on an error."""
-        before = {}
-        for name in changes:
-            path = self.source / f"{name}.md"
-            before[path] = path.read_bytes() if path.exists() else None
-        try:
-            for name, text in changes.items():
-                path = self.source / f"{name}.md"
-                if text is None:
-                    path.unlink(missing_ok=True)
-                else:
-                    _atomic_write(path, text.encode())
+    # -- writes -----------------------------------------------------------------------------
+
+    def start(self) -> Bundle:
+        """Finish what a crash left, then rebuild the bundle from the committed generation."""
+        with bundle_lock(self.out):
+            self.gens.adopt()
+            okf.sweep(self.out)
             okf.build(self.source, self.out)
             self.bundle = Bundle(self.out)
-        except BaseException:
-            for path, data in before.items():
-                if data is None:
-                    path.unlink(missing_ok=True)
-                else:
-                    _atomic_write(path, data)
-            raise
+        return self.bundle
 
     def put(self, doc_id: str, body: object, dry_run: bool = False) -> tuple[dict, str]:
         """Apply one edition. Returns (state, "applied" | "noop" | "valid") or raises Rejected.
 
-        supersedes tombstones the named documents in the same swap. dry_run runs every check,
-        including a scratch build, and stores nothing.
+        supersedes tombstones the named documents in the same commit. dry_run runs every check,
+        including the build and its load check, and stores nothing.
         """
         record = parse_put(doc_id, body, self.allowed, self.max_bytes)
         sha = record_sha256(record)
@@ -211,7 +188,7 @@ class Store:
                 "supersedes",
             )
         } | {"record_sha256": sha}
-        with source_lock(self.source, self.wait):
+        with bundle_lock(self.out, self.wait):
             manifest = self._manifest()
             current = manifest.get(doc_id)
             if current and current["state"] == "withdrawn":
@@ -226,21 +203,20 @@ class Store:
             old = record["supersedes"]
             if len((self._stems() - set(old)) | {doc_id}) > self.max_documents:
                 raise Rejected(413, "too_large", "documents")
-            changes = {doc_id: source_text(record), **dict.fromkeys(old)}
-            self._dry_run(changes)
+
+            def edit(m: dict, version: str) -> None:
+                now = _stamp()
+                for each in old:
+                    m[each] = _tombstone(m.get(each), now, version)
+                m[doc_id] = entry | {
+                    "state": "indexed", "updated_at": now, "applied_index_version": version
+                }  # fmt: skip
+
+            self._transact(
+                {doc_id: source_text(record), **dict.fromkeys(old)}, manifest, edit, dry_run
+            )
             if dry_run:
                 return self._state(doc_id, entry), "valid"
-            self._swap(changes)
-            now, version = _stamp(), self.bundle.index_version
-            for each in old:
-                manifest[each] = _tombstone(manifest.get(each), now, version)
-            manifest[doc_id] = entry | {
-                "state": "indexed",
-                "updated_at": now,
-                "applied_index_version": version,
-            }
-            self._save(manifest)
-            self._changed()
             return self._state(doc_id, manifest[doc_id]), "applied"
 
     def withdraw(self, doc_id: str, reason: str = "withdrawn") -> tuple[dict, str]:
@@ -255,18 +231,21 @@ class Store:
             raise invalid("id") from None
         if reason not in REASONS:
             raise invalid("reason")
-        with source_lock(self.source, self.wait):
+        with bundle_lock(self.out, self.wait):
             manifest = self._manifest()
             entry = manifest.get(doc_id)
             if entry and entry["state"] == "withdrawn":
                 return self._state(doc_id, entry), "noop"
-            if (self.source / f"{doc_id}.md").exists():  # removing a file cannot break a build
-                self._swap({doc_id: None})
+
+            def edit(m: dict, version: str) -> None:
+                if reason == "unrouted":
+                    m.pop(doc_id, None)
+                else:
+                    m[doc_id] = _tombstone(entry, _stamp(), version)
+
+            gone = (self.source / f"{doc_id}.md").exists()  # removing a file cannot break a build
+            self._transact({doc_id: None} if gone else {}, manifest, edit)
             if reason == "unrouted":
-                manifest.pop(doc_id, None)
-                gone = {"revision": 0, "state": "unrouted"}
-            else:
-                gone = manifest[doc_id] = _tombstone(entry, _stamp(), self.bundle.index_version)
-            self._save(manifest)
-            self._changed()
-            return self._state(doc_id, gone), "applied"
+                return {"id": doc_id, "revision": 0, "state": "unrouted",
+                        "index_version": self.bundle.index_version}, "applied"  # fmt: skip
+            return self._state(doc_id, manifest[doc_id]), "applied"

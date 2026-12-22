@@ -156,12 +156,6 @@ def _render(source: Path, out: Path) -> int:
     return len(docs)
 
 
-def dry_build(source: Path, scratch: Path) -> None:
-    """Build and load-check source in scratch (a new dir the caller removes). Raises if it fails."""
-    _render(source, scratch)
-    Bundle(scratch)
-
-
 def _versions(out: Path) -> list[Path]:
     return [
         p for p in out.parent.glob(f"{out.name}.*") if re.fullmatch(r"[0-9a-f]{64}", p.suffix[1:])
@@ -190,10 +184,11 @@ def sweep(out: Path) -> None:
         )
 
 
-def build(source: Path, out: Path) -> int:
-    """Build into a temp sibling, load-check it, then swap the out symlink to bundle.<version>.
+def prepare(source: Path, out: Path) -> tuple[Path, bool, int]:
+    """Render source in a temp sibling, load-check it, and name it out.<version>.
 
-    A failure at any step leaves the bundle out points at untouched. Returns the concept count.
+    Returns (version dir, whether it is new, concept count). Nothing live changes: out still
+    points where it did. The caller holds the bundle lock.
     """
     if out.exists() and not out.is_symlink() and any(out.iterdir()):
         index = out / "index.md"
@@ -205,17 +200,29 @@ def build(source: Path, out: Path) -> int:
     try:
         count = _render(source, tmp)
         final = out.parent / f"{out.name}.{Bundle(tmp).index_version}"  # the load check
-        if final.exists():  # same content as a version already on disk
-            shutil.rmtree(tmp)
-        else:
+        created = not final.exists()  # else the same content is already on disk
+        if created:
             os.replace(tmp, final)
-        _point(out, final)
+        else:
+            shutil.rmtree(tmp)
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
+    return final, created, count
+
+
+def publish(out: Path, final: Path) -> None:
+    """Swap the out symlink to final, then drop the other versions."""
+    _point(out, final)
     for old in _versions(out):
         if old != final:
             shutil.rmtree(old, ignore_errors=True)
+
+
+def build(source: Path, out: Path) -> int:
+    """prepare then publish. A failure at any step leaves the bundle out points at untouched."""
+    final, _, count = prepare(source, out)
+    publish(out, final)
     return count
 
 
