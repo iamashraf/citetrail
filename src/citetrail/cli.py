@@ -2,6 +2,7 @@
 
 import json
 import os
+import ssl
 from pathlib import Path
 from typing import Annotated
 
@@ -46,19 +47,46 @@ def serve(
     host: str = webserver.HOST,
     port: int = 8765,
     max_concurrency: int = 2,
-    insecure_localhost: Annotated[bool, typer.Option(help="no token; loopback only")] = False,
+    tls_cert: Annotated[Path | None, typer.Option(help="server certificate (PEM)")] = None,
+    tls_key: Annotated[Path | None, typer.Option(help="server private key (PEM)")] = None,
+    tls_client_ca: Annotated[Path | None, typer.Option(help="CA that signs client certs")] = None,
+    insecure_localhost: Annotated[bool, typer.Option(help="dev only: plain HTTP")] = False,
 ):
-    """Serve the provider API. The bearer token comes from CITETRAIL_TOKEN."""
-    token = os.environ.get("CITETRAIL_TOKEN") or None
-    if token is None and not insecure_localhost:
-        typer.echo("set CITETRAIL_TOKEN, or pass --insecure-localhost", err=True)
+    """Serve the provider API over mutual TLS. The bearer token comes from CITETRAIL_TOKEN."""
+
+    def refuse(message: str):
+        typer.echo(message, err=True)
         raise typer.Exit(2)
+
+    token = os.environ.get("CITETRAIL_TOKEN") or None
+    files = {"--tls-cert": tls_cert, "--tls-key": tls_key, "--tls-client-ca": tls_client_ca}
+    context = None
+    if insecure_localhost:
+        if any(files.values()):
+            refuse("--insecure-localhost cannot be combined with --tls-* flags")
+        if host not in webserver.LOOPBACK:
+            refuse("--insecure-localhost may only listen on a loopback address")
+        typer.echo(
+            "WARNING: --insecure-localhost serves plain HTTP with no client certificate. "
+            "Development only.",
+            err=True,
+        )
+    else:
+        if missing := [flag for flag, path in files.items() if path is None]:
+            refuse(f"mutual TLS is required; missing {', '.join(missing)}")
+        if token is None:
+            refuse("set CITETRAIL_TOKEN: the bearer token is the second factor beside mutual TLS")
+        try:
+            context = webserver.tls_context(tls_cert, tls_key, tls_client_ca)
+        except OSError, ssl.SSLError:
+            refuse("cannot load --tls-cert, --tls-key and --tls-client-ca: check the files")
     try:
-        server = webserver.make_server(load_backend(config), token, host, port, max_concurrency)
+        backend = load_backend(config)
+        server = webserver.make_server(backend, token, host, port, max_concurrency, context)
     except ValueError as err:
-        typer.echo(str(err), err=True)
-        raise typer.Exit(2) from err
-    typer.echo(f"http://{host}:{server.server_address[1]}")
+        refuse(str(err))
+    scheme = "https" if context else "http"
+    typer.echo(f"{scheme}://{host}:{server.server_address[1]}")
     server.serve_forever()
 
 

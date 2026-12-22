@@ -134,16 +134,17 @@ class LongRetryAfter(Recording):
 
 class Citetrail:
     def __init__(
-        self, bundle, script, requests, port=0, token=TOKEN, max_concurrency=2, handler=Recording
-    ):
+        self, bundle, script, requests, port=0, token=TOKEN, max_concurrency=2, handler=Recording,
+        tls=None,
+    ):  # fmt: skip
         self.model = Model(script)
         self.server = make_server(
-            OKFBackend(bundle, self.model), token, "127.0.0.1", port, max_concurrency
+            OKFBackend(bundle, self.model), token, "127.0.0.1", port, max_concurrency, tls
         )
         self.server.seen = self.seen = []  # every valid, authorised /v1/ground body
         self.server.requests = requests  # (method, path, status) of every request, in order
         self.server.RequestHandlerClass = handler
-        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.url = f"{'https' if tls else 'http'}://127.0.0.1:{self.server.server_address[1]}"
         threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True).start()
         self.index_version = bundle.index_version
 

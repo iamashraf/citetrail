@@ -1,9 +1,11 @@
 import json
+import ssl
 import subprocess
 import sys
 from pathlib import Path
 
 import httpx
+import pytest
 from typer.testing import CliRunner
 
 from citetrail import cli
@@ -38,12 +40,44 @@ def test_ask_and_eval_go_through_the_backend(monkeypatch, tmp_path):
     assert backend.tiers[-1] == "verified"
 
 
-def test_serve_refuses_to_start_without_a_token(monkeypatch):
+def tls_args(pki):
+    return ["--tls-cert", pki.server.crt, "--tls-key", pki.server.key, "--tls-client-ca", pki.ca]
+
+
+def test_serve_refuses_to_start_without_a_token(monkeypatch, pki):
     monkeypatch.delenv("CITETRAIL_TOKEN", raising=False)
     monkeypatch.setattr(cli, "load_backend", lambda path: 1 / 0)  # never reached
     for env in ({}, {"CITETRAIL_TOKEN": ""}):
-        result = CliRunner().invoke(cli.app, ["serve"], env=env)
+        result = CliRunner().invoke(cli.app, ["serve", *tls_args(pki)], env=env)
         assert result.exit_code == 2 and "CITETRAIL_TOKEN" in result.output
+
+
+def test_serve_refuses_plain_http_by_default_and_names_the_missing_flags(monkeypatch, pki):
+    monkeypatch.setattr(cli, "load_backend", lambda path: 1 / 0)  # never reached
+    env = {"CITETRAIL_TOKEN": "tok"}
+    result = CliRunner().invoke(cli.app, ["serve"], env=env)
+    assert result.exit_code == 2 and "--tls-cert, --tls-key, --tls-client-ca" in result.output
+    for keep in range(3):  # any one or two of the three flags is not enough
+        args = tls_args(pki)
+        some = [a for i, a in enumerate(args) if i // 2 == keep]
+        result = CliRunner().invoke(cli.app, ["serve", *some], env=env)
+        assert result.exit_code == 2 and "missing" in result.output
+    for flags in (args[:4], args[2:]):
+        assert CliRunner().invoke(cli.app, ["serve", *flags], env=env).exit_code == 2
+
+
+def test_serve_refuses_unreadable_tls_files(monkeypatch, pki, tmp_path):
+    monkeypatch.setattr(cli, "load_backend", lambda path: 1 / 0)  # never reached
+    args = tls_args(pki)
+    args[3] = str(tmp_path / "missing.key")
+    result = CliRunner().invoke(cli.app, ["serve", *args], env={"CITETRAIL_TOKEN": "tok"})
+    assert result.exit_code == 2 and "cannot load" in result.output
+
+
+def test_insecure_localhost_cannot_be_mixed_with_tls_flags(monkeypatch, pki):
+    monkeypatch.setattr(cli, "load_backend", lambda path: 1 / 0)  # never reached
+    result = CliRunner().invoke(cli.app, ["serve", "--insecure-localhost", *tls_args(pki)[:2]])
+    assert result.exit_code == 2 and "cannot be combined" in result.output
 
 
 def test_serve_without_a_token_is_loopback_only(monkeypatch):
@@ -53,7 +87,7 @@ def test_serve_without_a_token_is_loopback_only(monkeypatch):
     assert result.exit_code == 2 and "loopback" in result.output
 
 
-def test_serve_runs_the_real_server(make_bundle, tmp_path):
+def test_serve_runs_the_real_server_over_mutual_tls(make_bundle, tmp_path, pki):
     root = make_bundle()
     config = tmp_path / "config.yaml"
     config.write_text(
@@ -63,22 +97,48 @@ def test_serve_runs_the_real_server(make_bundle, tmp_path):
     exe = Path(sys.executable).parent / "citetrail"
     env = {"CITETRAIL_TOKEN": "tok", "PATH": "/usr/bin:/bin"}
     proc = subprocess.Popen(
-        [exe, "serve", "--config", config, "--port", "0"],
+        [exe, "serve", "--config", config, "--port", "0", *tls_args(pki)],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
     )  # fmt: skip
     try:
         url = proc.stdout.readline().strip()
-        assert url.startswith("http://127.0.0.1:")
-        assert httpx.get(url + "/healthz", trust_env=False).status_code == 200
-        assert httpx.get(url + "/v1/capabilities", trust_env=False).status_code == 401
+        assert url.startswith("https://127.0.0.1:")
+        ctx = ssl.create_default_context(cafile=pki.ca)
+        ctx.load_cert_chain(pki.client.crt, pki.client.key)
+        get = httpx.Client(verify=ctx, trust_env=False)
+        assert get.get(url + "/healthz").status_code == 200
+        assert get.get(url + "/v1/capabilities").status_code == 401
         headers = {"Authorization": "Bearer tok"}
-        caps = httpx.get(url + "/v1/capabilities", headers=headers, trust_env=False)
+        caps = get.get(url + "/v1/capabilities", headers=headers)
         assert caps.status_code == 200 and caps.json()["labels"]
+        # no client cert: the handshake fails
+        with pytest.raises(httpx.TransportError):
+            httpx.get(url + "/healthz", verify=ssl.create_default_context(cafile=pki.ca))
         # the model is unreachable (port 9): one fixed 503, no detail
         body = {"query": "QUERYCANARY", "labels": ["public"], "deadline_ms": 2000}
-        r = httpx.post(url + "/v1/ground", json=body, headers=headers, trust_env=False)
+        r = get.post(url + "/v1/ground", json=body, headers=headers)
         assert r.status_code == 503 and r.json() == {"error": "unavailable"}
     finally:
         proc.terminate()
         err = proc.communicate(timeout=10)[1]
     assert "QUERYCANARY" not in err and "POST /v1/ground 503" in err
+
+
+def test_insecure_localhost_serves_plain_http_with_a_loud_warning(make_bundle, tmp_path):
+    root = make_bundle()
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        f"backend: okf\nbundle: {root.name}\nmodel: m\nbase_url: http://127.0.0.1:9\n"
+        "num_ctx: 1\nmax_steps: 2\n"
+    )
+    exe = Path(sys.executable).parent / "citetrail"
+    proc = subprocess.Popen(
+        [exe, "serve", "--config", config, "--port", "0", "--insecure-localhost"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env={"PATH": "/usr/bin:/bin"},
+    )  # fmt: skip
+    try:
+        assert proc.stdout.readline().startswith("http://127.0.0.1:")
+    finally:
+        proc.terminate()
+        err = proc.communicate(timeout=10)[1]
+    assert "WARNING" in err and "Development only" in err

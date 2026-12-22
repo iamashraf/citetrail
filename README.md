@@ -19,11 +19,13 @@ all their labels are in the request. Superseded editions stay hidden unless the 
 `as_of` or `include_superseded`.
 
 ```
-export CITETRAIL_TOKEN=$(openssl rand -hex 16)    # or: --insecure-localhost
-uv run citetrail serve --port 8765                # 127.0.0.1, 2 requests at once, 429 beyond
-curl -s -H "Authorization: Bearer $CITETRAIL_TOKEN" -H "Content-Type: application/json" \
-  -d @examples/ground_request.json http://127.0.0.1:8765/v1/ground
+export CITETRAIL_TOKEN=$(openssl rand -hex 16)
+uv run citetrail serve --port 8765 --tls-cert server.crt --tls-key server.key --tls-client-ca ca.crt
+curl -s --cacert ca.crt --cert client.crt --key client.key -H "Authorization: Bearer $CITETRAIL_TOKEN" \
+  -H "Content-Type: application/json" -d @examples/ground_request.json https://127.0.0.1:8765/v1/ground
 ```
+
+The server needs mutual TLS (TLS 1.2 or newer) and the bearer token together. A client without a certificate from `--tls-client-ca` fails the handshake, on `/healthz` and `/readyz` too. `serve` exits 2 unless all three `--tls-*` flags and the token are set. `--insecure-localhost` serves plain HTTP on a loopback host for development and prints a warning. `hostkit.client.GroundClient` takes `ssl_context=` or `cert_files=(cert, key, ca)`.
 
 Also `GET /v1/capabilities`, `/healthz`, `/readyz`. A model failure is a fixed 503, never `none`.
 
