@@ -232,7 +232,7 @@ class OKFBackend:
         deadline_ms: int | None,
     ) -> Answer:
         today = as_of or self.today or date.today()
-        end = time.monotonic() + deadline_ms / 1000 if deadline_ms else None
+        end = None if deadline_ms is None else time.monotonic() + deadline_ms / 1000
         if host:  # the host decided the edition need; no text rules
             years, past = set(), False
         else:
