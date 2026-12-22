@@ -2,7 +2,7 @@
 
 import hashlib
 import json
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 
 from citetrail import bundle as okf
 from citetrail.bundle import InvalidDocument, check_document, check_id
@@ -93,9 +93,11 @@ def parse_put(doc_id: str, body: object, allowed: frozenset[str] | None, max_byt
     try:
         if not _clean(stamp) or len(stamp) != 10:
             raise ValueError
-        date.fromisoformat(stamp)
+        day = date.fromisoformat(stamp)
     except ValueError:
         raise invalid("effective_date") from None
+    if day > datetime.now(UTC).date() + timedelta(days=1):  # a day of slack for clock zones
+        raise invalid("effective_date")
     tags = body.get("tags", [])
     if not isinstance(tags, list) or not all(
         _clean(t) and t and not any(c.isspace() or c == "," for c in t) for t in tags

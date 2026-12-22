@@ -225,3 +225,11 @@ def test_ingest_on_declares_limits_id_rules_and_labels(start):
     assert caps["ingest_labels"] == ["public", "verified"]
     assert api.put().status_code == 200  # an id the pattern accepts is not refused
     assert api.caps().json()["labels"] == ["public"]  # labels now come from the new bundle
+
+
+def test_an_upload_is_found_whatever_date_the_provider_pins_as_today(start):
+    from datetime import date
+
+    api = start(today=date(2000, 1, 1))  # config.yaml pins today; an upload is dated after it
+    assert api.put().status_code == 200
+    assert api.ground().json()["status"] == "found"

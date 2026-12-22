@@ -81,11 +81,13 @@ def store(tmp_path):
 def start(tmp_path):
     started = []
 
-    def make(*, ctx=None, verify=True, client_sans=(), write_sans=(), write_token=WRITE, **kw):
+    def make(
+        *, ctx=None, verify=True, client_sans=(), write_sans=(), write_token=WRITE, today=None, **kw
+    ):
         store = Store(tmp_path / "source", tmp_path / "bundle", **kw)
         store.start()
         server = make_server(
-            OKFBackend(store.bundle, Model()), READ, tls=ctx, client_sans=client_sans,
+            OKFBackend(store.bundle, Model(), today=today), READ, tls=ctx, client_sans=client_sans,
             write_token=write_token, write_sans=write_sans,
             store=store if write_token else None,
         )  # fmt: skip

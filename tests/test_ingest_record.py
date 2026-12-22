@@ -1,6 +1,7 @@
 """Validation of a PUT body and the record hash: pure functions, no files."""
 
 import hashlib
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -107,3 +108,11 @@ def test_record_sha256_test_vector():
     assert record_sha256({k: v for k, v in record.items() if k not in ("tags", "approved_by")}) == (
         record_sha256(record)
     )
+
+
+def test_the_effective_date_may_be_today_or_tomorrow_but_not_later():
+    now = datetime.now(UTC).date()
+    for ok in (now, now + timedelta(days=1)):
+        parse_put("fees-a", body(effective_date=ok.isoformat()), None, 10_000)
+    late = body(effective_date=(now + timedelta(days=2)).isoformat())
+    assert reject(parse_put, "fees-a", late, None, 10_000) == (422, "invalid", "effective_date")
