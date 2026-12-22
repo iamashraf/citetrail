@@ -4,6 +4,7 @@ Standard library only and nothing backend-specific, so any knowledge backend can
 """
 
 from dataclasses import dataclass, field
+from datetime import date
 from typing import Literal, Protocol
 
 Tier = Literal["unverified", "verified"]
@@ -25,6 +26,7 @@ class Citation:
     superseded_by: str | None
     text: str
     tags: tuple[str, ...] = ()
+    labels: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -44,8 +46,19 @@ class Answer:
 
 class KnowledgeBackend(Protocol):
     def answer(
-        self, question: str, *, tier: Tier = "unverified", deadline_ms: int | None = None
+        self,
+        question: str,
+        *,
+        tier: Tier = "unverified",
+        labels: frozenset[str] | None = None,
+        as_of: date | None = None,
+        include_superseded: bool = False,
+        deadline_ms: int | None = None,
     ) -> Answer:
         """Decline with reason "deadline" when deadline_ms is spent. Raise KnowledgeUnavailable
-        when the backend cannot run."""
+        when the backend cannot run.
+
+        labels (the host's call) replaces tier and the question-text rules: the host also decides
+        as_of and include_superseded. Without labels, tier maps to labels and the rules apply.
+        """
         ...

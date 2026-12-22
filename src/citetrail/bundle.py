@@ -1,5 +1,6 @@
 """Build an OKF v0.3 bundle from the bank's Markdown documents, and load one."""
 
+import hashlib
 import posixpath
 import re
 import shutil
@@ -93,6 +94,8 @@ def build(source: Path, out: Path) -> int:
         front["sources"] = [{"resource": f"urn:synapse-docs:{stem}", "title": title}]
         for key in ("audience", "approved_by", "effective_date"):
             front[f"x-synapse-{key}"] = str(meta.get(key, ""))
+        if "labels" in meta:
+            front["x-synapse-labels"] = meta["labels"]
 
         links = [newer] if newer else []
         links += [s for s, d in docs.items() if d[4].get("superseded_by") == stem]
@@ -134,11 +137,13 @@ class Bundle:
         base = root.resolve()
         self.concepts: dict[str, Concept] = {}
         self.indexes: dict[str, str] = {}
+        digest = hashlib.sha256()
         for file in sorted(root.rglob("*.md")):
             rel = file.relative_to(root)
             if any(p.startswith(".") for p in rel.parts) or not file.resolve().is_relative_to(base):
                 continue
             path, text = rel.as_posix(), _read(file)
+            digest.update(f"{path}\0{text}\0".encode())
             if rel.name == "index.md":
                 self.indexes[path] = split_front_matter(text)[1]
             elif rel.name != "log.md":
@@ -146,6 +151,7 @@ class Bundle:
                 if isinstance(meta, dict) and meta.get("type"):
                     self.concepts[path] = Concept(path, meta, body.split(RELATED)[0])
                     self.concepts[path].meta["x-related"] = body.partition(RELATED)[2]
+        self.index_version = digest.hexdigest()  # changes with any byte of any file
 
     def resolve(self, target: str, from_path: str = "index.md") -> str | None:
         """OKF §6: a leading / is the bundle root, anything else is relative to the file."""
@@ -175,8 +181,20 @@ def is_stale(value: object, now: datetime) -> bool:
         return True
 
 
-def edition_year(concept: Concept) -> int | None:
+def edition_date(concept: Concept) -> date | None:
     try:
-        return date.fromisoformat(str(concept.meta.get("x-synapse-effective_date"))).year
+        return date.fromisoformat(str(concept.meta.get("x-synapse-effective_date")))
     except ValueError:
         return None
+
+
+def edition_year(concept: Concept) -> int | None:
+    edition = edition_date(concept)
+    return edition.year if edition else None
+
+
+def concept_labels(concept: Concept) -> frozenset[str]:
+    """Audience plus labels. None means the concept is visible to nobody."""
+    extra = concept.meta.get("x-synapse-labels")
+    found = [concept.meta.get("x-synapse-audience"), *(extra if isinstance(extra, list) else [])]
+    return frozenset(label for label in found if isinstance(label, str) and label)
