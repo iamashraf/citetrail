@@ -11,13 +11,8 @@ import math
 import os
 import unicodedata
 
-from hostkit.client import (
-    TRANSIENT,
-    ContractMismatch,
-    GroundClient,
-    ProviderRejected,
-    ProviderUnavailable,
-)
+from hostkit.client import GroundClient
+from hostkit.results import TRANSIENT, ContractMismatch, ProviderRejected, ProviderUnavailable
 
 LABELS = {"unverified": ["public"], "verified": ["public", "verified"]}
 DEADLINE_MS = 2000  # used when search() gets no deadline_ms; Synapse's worker gives up at 2.5 s
@@ -108,10 +103,8 @@ class CitetrailBackend:
         cap = (caps.get("limits") or {}).get("max_items")
         self._max_items = cap if type(cap) is int and cap >= 1 else None
         self._nonempty = ((caps.get("limits") or {}).get("max_item_chars") or 0) > 0
-        self._seen: tuple[str, list] = (
-            caps.get("index_version") or "unknown",
-            [],
-        )  # one swap: (version, passages)
+        # one swap: (version, passages)
+        self._seen: tuple[str, list] = (caps.get("index_version") or "unknown", [])
 
     @property
     def passages(self) -> list:

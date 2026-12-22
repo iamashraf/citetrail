@@ -16,13 +16,8 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from typing import Any
 
-from hostkit.client import (
-    ContractMismatch,
-    ProviderRejected,
-    ProviderUnavailable,
-    Result,
-    new_traceparent,
-)
+from hostkit.results import ContractMismatch, ProviderRejected, ProviderUnavailable, Result
+from hostkit.wire import new_traceparent
 
 log = logging.getLogger(__name__)
 ROLES = ("primary", "fallback", "shadow")

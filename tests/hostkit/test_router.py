@@ -4,16 +4,11 @@ import time
 
 import pytest
 
-from hostkit.client import (
-    TRACEPARENT_RE,
-    ContractMismatch,
-    GroundClient,
-    ProviderRejected,
-    ProviderUnavailable,
-    Result,
-)
+from hostkit.client import GroundClient
 from hostkit.fakes import FakeProvider
+from hostkit.results import ContractMismatch, ProviderRejected, ProviderUnavailable, Result
 from hostkit.router import Breaker, Router
+from hostkit.wire import TRACEPARENT_RE
 
 CANARY = "CANARY-QUESTION-TEXT-8841"
 

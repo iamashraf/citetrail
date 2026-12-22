@@ -11,8 +11,9 @@ import pytest
 from citetrail.backend import OKFBackend
 from citetrail.bundle import Bundle, build
 from citetrail.server import make_server
-from hostkit.client import GroundClient, ProviderRejected
+from hostkit.client import GroundClient
 from hostkit.fakes import FakeProvider
+from hostkit.results import ProviderRejected
 from hostkit.router import Router
 from hostkit.verify import verify
 
