@@ -2,15 +2,17 @@
 
 import hashlib
 import json
+from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
-from citetrail.backend import OKFBackend, load_backend
+from citetrail.backend import OKFBackend, load_backend, load_config
 from citetrail.bundle import Bundle, Concept
 from citetrail.contract import KnowledgeUnavailable
 from citetrail.ground import ground
-from citetrail.retrieve import excerpt, search
+from citetrail.retrieve import Retriever, excerpt
 from conftest import Scripted
 
 CARDS = "/docs/fees-cards.md"
@@ -28,6 +30,12 @@ def backend(make_bundle, llm, extra=None, **kw):
 def ask(make_bundle, llm, question="late payment fee", labels=("public",), extra=None, **kw):
     b = backend(make_bundle, llm, extra)
     return b.answer(question, labels=frozenset(labels), **kw)
+
+
+def search(cs, query, k):
+    """BM25 only: a Retriever with no embedder."""
+    bundle = SimpleNamespace(concepts={c.path: c for c in cs}, index_version="v")
+    return Retriever(bundle).search(cs, query, k)
 
 
 def concept(name, title, body, tags=()):
@@ -64,16 +72,31 @@ def test_unit_excerpt_keeps_intro_and_best_sections_unchanged():
     body = "# T\n\nintro\n\n## Fees\nlate fee 12\n\n## Hours\nopen nine\n\n## Rates\nsavings rate\n"
     out = excerpt(body, "late fee", keep=1)
     assert out == "# T\n\nintro\n\n## Fees\nlate fee 12\n\n"
-    assert excerpt(body, "zebra") == "# T\n\nintro\n\n"  # nothing matches: intro only
+    assert excerpt(body, "zebra", keep=1) == "# T\n\nintro\n\n## Fees\nlate fee 12\n\n"  # in order
     assert excerpt("no headings", "x") == "no headings"
     assert all(line in body for line in out.splitlines())
+
+
+def test_unit_excerpt_shows_an_answer_section_ranked_fourth_by_overlap():
+    sections = [
+        ("Fees", "the mortgage fee and the exit fee sit in the fee table"),
+        ("Moving house", "you can take the mortgage fee with you; exit fee waived on moving"),
+        ("Exit fee rules", "an exit fee may apply: exit fee notes"),
+        ("Early repayment", "the exit fee is £95"),
+        ("Hours", "open nine"),
+    ]
+    body = "# Mortgage\n\nintro\n\n" + "".join(f"## {n}\n{t}\n\n" for n, t in sections)
+    shown = excerpt(body, "what is the exit fee on a mortgage")
+    assert "the exit fee is £95" in shown and "open nine" not in shown
+    assert "the exit fee is £95" not in excerpt(body, "what is the exit fee on a mortgage", keep=3)
 
 
 def test_edge_quote_from_a_trimmed_section_is_still_valid(make_bundle):
     long = {
         "long": (
             'x-synapse-audience: public\nx-synapse-effective_date: "2026-01-01"',
-            "# Long\n\nintro\n\n## Hours\nopen nine\n\n## Dormant fee\nDORMANTCANARY fee is £5.\n",
+            "# Long\n\nintro\n\n## S1\nx\n\n## S2\ny\n\n## S3\nz\n\n## Dormant fee\n"
+            "DORMANTCANARY fee is £5.\n\n## Hours\nopen nine\n",
         )
     }
     llm = Scripted(quote("DORMANTCANARY fee is £5.", "/docs/long.md"))
@@ -92,6 +115,13 @@ def test_unit_one_call_returns_verbatim_evidence(make_bundle):
     assert r.answer == "The late payment fee is £12."
 
 
+def test_unit_prompt_tells_the_model_to_decline_own_account_and_other_bank_questions(make_bundle):
+    llm = Scripted(DECLINE)
+    ask(make_bundle, llm, question="what is my late payment fee balance")
+    system = " ".join(llm.shown)
+    assert "customer's own account" in system and "another bank" in system
+
+
 def test_unit_decline_is_final_after_one_call(make_bundle):
     llm = Scripted(DECLINE, DECLINE, DECLINE)
     r = ask(make_bundle, llm)
@@ -101,6 +131,11 @@ def test_unit_decline_is_final_after_one_call(make_bundle):
 def test_unit_default_mode_is_the_agent_loop(make_bundle):
     b = OKFBackend(Bundle(make_bundle()), Scripted())
     assert b.mode == "agent"
+
+
+def test_unit_shipped_config_defaults_to_retrieve_first_with_embeddings():
+    cfg = load_config(Path(__file__).parent.parent / "config.yaml")
+    assert (cfg["mode"], cfg["embed_model"]) == ("retrieve_first", "nomic-embed-text")
 
 
 def test_unit_unknown_mode_is_refused(make_bundle):

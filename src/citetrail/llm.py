@@ -18,6 +18,34 @@ class LLMClient(Protocol):
     def chat(self, messages: Messages, json_mode: bool = False, **opts: Any) -> str: ...
 
 
+class EmbeddingUnavailable(Exception):
+    """The embedding backend did not answer in time, or answered something unusable."""
+
+
+class OllamaEmbedder:
+    def __init__(
+        self,
+        model: str,
+        base_url: str = "http://localhost:11434",
+        transport: httpx.BaseTransport | None = None,
+    ):
+        self.model = model
+        self._http = httpx.Client(base_url=base_url, transport=transport)
+
+    def embed(self, texts: list[str], timeout: float) -> list[list[float]]:
+        try:
+            resp = self._http.post(
+                "/api/embed", json={"model": self.model, "input": texts}, timeout=timeout
+            )
+            resp.raise_for_status()
+            vectors = resp.json()["embeddings"]
+        except (httpx.HTTPError, ValueError, KeyError) as err:
+            raise EmbeddingUnavailable(type(err).__name__) from err
+        if len(vectors) != len(texts) or not all(isinstance(v, list) and v for v in vectors):
+            raise EmbeddingUnavailable("unusable reply")
+        return vectors
+
+
 class OllamaClient:
     def __init__(
         self,
