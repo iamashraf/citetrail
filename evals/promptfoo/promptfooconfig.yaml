@@ -1,0 +1,10 @@
+# Run: python make_tests.py && npx promptfoo@latest eval -c promptfooconfig.yaml
+# Python needs citetrail importable: PROMPTFOO_PYTHON="uv run --project ../.. python" or the repo venv.
+description: citetrail answers on the tune set (code assertions only, no judge model)
+prompts:
+  - "{{question}}"
+providers:
+  - id: file://provider.py
+    config:
+      tier: unverified
+tests: file://tests.yaml
