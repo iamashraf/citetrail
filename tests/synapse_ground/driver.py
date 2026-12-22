@@ -8,6 +8,7 @@ JSON command per stdin line with one JSON line on the protocol channel:
     (the worker's own client)
   {"op": "burst", "call": "u", "queries": [..]}  -> [{"status", "json"}, ..] (sent concurrently)
   {"op": "breaker"}  -> {"failures", "left"}: the primary's breaker, seconds until it may probe
+  {"op": "router"}  -> {"primary", "fallback", "remote"}: type names, count of remote providers
   {"op": "quit"}
 Env DRIVER_BREAKER_COOLDOWN_S / DRIVER_CAPS_REFRESH_S shorten Synapse's module constants
 (BREAKER_COOLDOWN_S, CAPS_REFRESH_S):
@@ -101,6 +102,15 @@ def main() -> None:
         if cmd["op"] == "breaker":
             b = ROUTER["r"].primary.breaker
             return {"failures": b.failures, "left": b.open_until - b.clock()}
+        if cmd["op"] == "router":  # what the service's router holds: how many remote providers
+            r = ROUTER["r"]
+            return {
+                "primary": type(r.primary).__name__,
+                "fallback": type(r.fallback).__name__ if r.fallback else None,
+                "remote": sum(
+                    isinstance(v, ground_router.RemoteProvider) for v in vars(r).values()
+                ),
+            }
         if cmd["op"] == "client":
             client = KnowledgeClient(
                 call, TOKENS[call], agent=agent, base_url="http://k", transport=transport
