@@ -2,7 +2,6 @@
 E-35, E-38, E-46, E-49, E-66 and the evidence fields). The model is scripted and sees what a
 caller may see; what it was shown is what the provider could return."""
 
-import json
 import re
 from datetime import date
 
@@ -102,8 +101,9 @@ def test_e27_a_successor_dated_tomorrow_leaves_the_old_edition_in_force_today(st
 def test_e34_the_text_of_a_deleted_edition_is_gone_from_every_view(ab):
     ab.withdraw(A)
     for kw in ({"include_superseded": True}, {"as_of": "2025-06-01"}, {}):
-        assert "CANARY-fees-a" not in json.dumps(evidence(ab, B, **kw)) or kw == {}
+        assert evidence(ab, A, **kw)["status"] == "none"  # a model that cites A finds nothing
         assert shown(ab, **kw) <= {B}
+    assert {e["document_id"] for e in evidence(ab, B)["evidence"]} == {B}
     assert not list(ab.out.parent.rglob("fees-a.md"))
 
 

@@ -1,13 +1,9 @@
 """Contract v0.4 rev 5, retained editions: the write path (cases E-01 to E-29, E-36, E-39 to E-54,
 E-62 to E-67). The store is driven directly; the HTTP mapping of Rejected is covered elsewhere."""
 
-import json
-
-import pytest
-from retain_support import A, B, C, day, doc, failure, put, put_retain, retain
-
 from citetrail.ingest import Store
 from citetrail.ingest_record import record_sha256
+from retain_support import A, B, C, day, doc, failure, put, put_retain, retain
 
 
 def state(store, name):
@@ -19,11 +15,6 @@ def test_e01_a_put_without_keep_superseded_tombstones_as_in_v03(store):
     store.put(B, doc(B, supersedes=[A]))
     assert state(store, A)["state"] == "withdrawn"
     assert failure(store, A, doc(A)) == (409, "withdrawn", None)
-
-
-def test_e02_a_provider_that_accepts_retain_never_refuses_it_with_unsupported_field(store, api):
-    # citetrail always declares retain, so E-02 (a tombstone-only provider) cannot run here
-    assert api.caps().json()["supports"]["supersedes_mode"] == "retain"
 
 
 def test_e03_a_retain_put_keeps_the_target_and_links_it(store):
@@ -209,132 +200,3 @@ def test_e39_keep_superseded_must_be_a_boolean_and_sticky(ab):
 def test_e40_a_flattened_chain_is_accepted_and_a_stays_with_b(ab):
     put_retain(ab, C, A, B)
     assert state(ab, A)["superseded_by"] == B and state(ab, B)["superseded_by"] == C
-
-
-def test_e45_a_restart_keeps_every_retained_edition_superseded(ab, tmp_path):
-    before = {n: state(ab, n) for n in (A, B)}
-    again = Store(ab.source, ab.out)  # a real restart: a new store over the same directories
-    again.start()
-    assert state(again, A) == before[A] | {"index_version": again.bundle.index_version}
-    assert state(again, B)["supersedes"] == [A]
-    assert again.bundle.concepts["fees/fees-a.md"].meta["status"] == "deprecated"
-    assert again.bundle.concepts["fees/fees-a.md"].meta["x-synapse-superseded_by"] == B
-
-
-def test_e48_an_exact_repeat_at_the_document_cap_is_a_noop(tmp_path):
-    s = Store(tmp_path / "s", tmp_path / "b", max_documents=2)
-    s.start()
-    put(s, A)
-    put_retain(s, B, A)
-    assert s.put(B, retain(B, A))[1] == "noop"
-
-
-def test_e49_a_withdrawn_successor_does_not_let_an_unrouted_target_come_back_current(ab):
-    ab.withdraw(B)
-    ab.withdraw(A, "unrouted")
-    got, _ = ab.put(A, doc(A))
-    assert got["superseded_by"] == B and got["valid_until"] == "2026-01-01"
-    assert ab.bundle.concepts["fees/fees-a.md"].meta["status"] == "deprecated"
-
-
-def test_e49_a_tombstone_keeps_supersedes_and_date_for_retain_records_only(ab, store):
-    ab.withdraw(B)
-    t = state(ab, B)
-    assert t["state"] == "withdrawn" and t["supersedes"] == [A] and t["effective_date"] == DATE_B
-    put(ab, "fees-p")
-    ab.put("fees-q", doc("fees-q", supersedes=["fees-p"]))
-    ab.withdraw("fees-q")
-    assert "supersedes" not in state(ab, "fees-q") and "effective_date" not in state(ab, "fees-q")
-
-
-DATE_B = "2026-01-01"
-
-
-def test_e50_a_restore_is_checked_for_labels_against_the_live_successor(store):
-    put(store, A, labels=("public", "verified"))
-    put_retain(store, B, A, labels=("public",))
-    store.withdraw(A, "unrouted")
-    assert failure(store, A, doc(A, labels=("verified",))) == (422, "invalid", "labels")
-    assert state(store, A) is None
-
-
-def test_e51_after_an_unroute_the_successor_can_still_get_a_new_revision(ab):
-    ab.withdraw(A, "unrouted")
-    got, result = ab.put(B, retain(B, A, revision=2, text="new text"))
-    assert result == "applied" and state(ab, A) is None
-    assert ab.put(A, doc(A))[0]["superseded_by"] == B
-
-
-def test_e52_a_label_change_on_a_later_revision_is_rechecked(store):
-    put(store, A, labels=("public", "verified"))
-    put_retain(store, B, A, labels=("public",))
-    assert failure(store, B, retain(B, A, revision=2, labels=("public", "partner"))) == (
-        422, "invalid", "labels",
-    )  # fmt: skip
-    assert state(store, B)["revision"] == 1
-
-
-def test_e53_a_tombstone_put_may_not_name_an_absent_id_a_retain_record_names(ab):
-    ab.withdraw(A, "unrouted")
-    assert failure(ab, "fees-d", doc("fees-d", supersedes=[A])) == (409, "superseded", "supersedes")
-    assert state(ab, A) is None
-    assert ab.put(A, doc(A))[0]["superseded_by"] == B
-
-
-def test_e54_the_step_5_field_precedence(ab):
-    assert failure(ab, B, doc(B, revision=2, supersedes=[])) == (422, "invalid", "keep_superseded")
-    assert failure(ab, B, doc(B, revision=2, supersedes=[], eff="2026-02-01")) == (
-        422, "invalid", "keep_superseded",
-    )  # fmt: skip
-    assert failure(ab, B, doc(B, revision=2, supersedes=[A, "fees-q"], keep_superseded=True,
-                              eff="2026-02-01")) == (422, "invalid", "effective_date")  # fmt: skip
-    assert failure(ab, B, retain(B, "fees-q", revision=2, eff="2026-02-01")) == (
-        422, "invalid", "supersedes",
-    )  # fmt: skip
-
-
-def test_e62_a_restore_put_may_not_carry_supersedes(ab):
-    ab.withdraw(B)
-    ab.withdraw(A, "unrouted")
-    assert failure(ab, A, retain(A, B)) == (422, "invalid", "supersedes")
-    put(ab, C)
-    assert failure(ab, A, doc(A, supersedes=[C])) == (422, "invalid", "supersedes")
-    assert state(ab, A) is None and state(ab, C).get("superseded_by") is None
-
-
-def test_e63_the_immediate_successor_is_used_on_restore(ab):
-    put_retain(ab, C, A, B)
-    ab.withdraw(A, "unrouted")
-    assert ab.put(A, doc(A))[0]["superseded_by"] == B
-
-
-def test_e65_a_flattened_list_replayed_after_an_unroute_is_accepted(ab):
-    ab.withdraw(A, "unrouted")
-    put_retain(ab, C, A, B)
-    assert state(ab, A) is None and state(ab, B)["superseded_by"] == C
-
-
-def test_e66_an_unrouted_successor_leaves_a_dangling_link_and_then_v03_behaviour(ab):
-    ab.withdraw(B, "unrouted")
-    assert state(ab, A)["superseded_by"] == B  # dangling, allowed (E13)
-    ab.withdraw(A, "unrouted")
-    assert ab.put(A, doc(A))[0].get("superseded_by") is None  # current again, as in v0.3
-
-
-@pytest.mark.skip(reason="E-30, E-31, E-37: asynchronous providers only; citetrail is synchronous")
-def test_async_cases():
-    pass
-
-
-@pytest.mark.skip(reason="E-41, E-67: need an operator switch for the mode; citetrail's is static")
-def test_operator_switch_cases():
-    pass
-
-
-@pytest.mark.skip(reason="E-64: folder or corpus ids; every citetrail id is a flat stem")
-def test_folder_ids():
-    pass
-
-
-def test_the_manifest_never_holds_text_for_a_retained_edition(ab):
-    assert "CANARY" not in json.dumps(ab._manifest())

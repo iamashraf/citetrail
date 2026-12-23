@@ -1,4 +1,4 @@
-# Conformance cases (contract v0.3 draft)
+# Conformance cases (contract v0.3 draft; v0.4 cases at the end)
 
 One row per rule in `contract-v0.3.openapi.yaml` (`x-rules`). Rules B1 to S10 are unchanged from v0.2. I1 to I8 are the optional write path. Each row has a provider-side check and a host-side check.
 A provider passes when every provider-side check passes. A host library passes when every host-side check passes against a fake provider.
@@ -39,3 +39,14 @@ The runner does not exist yet (review item S12). Do not freeze 1.0 until it pass
 | Two write paths | A provider that ingests by this API does not also read an export folder. citetrail reads only its own source dir |
 | Batch PUT | Not needed: an edition is one PUT with supersedes |
 | supersedes_mode (keep the old edition as deprecated) | Later, additive |
+
+## Contract v0.4 rev 5: retained editions (E-01 to E-67)
+
+Run by `tests/conformance/test_v04_*.py`. Each pytest name starts with its case id (`test_e24b_...`).
+
+| Files | Cases | Result for citetrail |
+|---|---|---|
+| `test_v04_write.py` | E-01, E-03, E-11 to E-29, E-36, E-39, E-40 | pass |
+| `test_v04_restore.py` | E-45, E-48 to E-54, E-62, E-63, E-65, E-66 | pass |
+| `test_v04_read.py` | E-04 to E-10, E-15, E-21 to E-27, E-34, E-35, E-38, E-46, E-49, E-66, evidence fields | pass |
+| `test_v04_skipped.py` | E-02, E-30, E-31, E-37 (async); E-32, E-33, E-42 to E-44, E-56 to E-61 (host); E-41, E-64, E-67 (optional); E-47, E-55 (S11, not in this branch) | skipped, each with its reason |

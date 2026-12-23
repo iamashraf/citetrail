@@ -9,7 +9,7 @@ from citetrail.ground_request import MAX_BODY_BYTES, MAX_DEADLINE_MS, MAX_QUERY_
 from citetrail.ingest import Store
 from citetrail.llm import LLMClient
 
-CONTRACT = "0.3"  # read paths are unchanged from 0.2: a 0.2 host keeps working
+CONTRACT = "0.4"  # additive since 0.2: a 0.2 or 0.3 host keeps working
 
 
 class BundleBackend(KnowledgeBackend, Protocol):
