@@ -8,6 +8,7 @@ import time
 import httpx
 import pytest
 
+from citetrail.capabilities import CONTRACT
 from load_support import TOKEN, FakeModel, body
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -318,7 +319,7 @@ def test_int_a_tls_client_that_leaves_aborts_the_call(serve, pki):
 def test_int_capabilities_carry_the_slots_and_a_load_object_and_keep_the_contract(serve):
     _, _, url = serve(FakeModel(), slots=3, queue_max=7)
     c = caps(url).json()
-    assert c["contract"] == "0.3" and c["limits"]["max_concurrency"] == 3
+    assert c["contract"] == CONTRACT and c["limits"]["max_concurrency"] == 3
     assert c["load"] == {
         "queue_depth": 0, "queue_max": 7, "p50_ms": None, "p95_ms": None, "shed_total": 0
     }  # fmt: skip

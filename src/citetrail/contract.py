@@ -28,6 +28,7 @@ class Citation:
     tags: tuple[str, ...] = ()
     labels: tuple[str, ...] = ()
     path: str = ""  # bundle-relative, unique where document (the file stem) is not
+    valid_until: str | None = None  # exclusive end of a retained edition (contract v0.4, E13)
 
 
 @dataclass(frozen=True)

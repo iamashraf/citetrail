@@ -39,7 +39,11 @@ Contract v0.3: `tests/contract-v0.3.openapi.yaml` (v0.2 read paths are unchanged
 | Reply | `status` is `found` or `none`. `reason` is open. `deadline` and `step_limit` are transient. |
 | Ids | `<provider>:<path>@<date>[#s<n>]`, unique per reply. |
 | Errors | `{error, field?, retry_after_ms?}`. Retry-After on 429 and 503. |
-| Version | `/v1`. `capabilities.contract` is `"0.3"`. `index_version` and `supports` are required. |
+| Version | `/v1`. `capabilities.contract` is `"0.4"`. `index_version` and `supports` are required. |
+
+## Retained editions (contract v0.4)
+
+A PUT with `supersedes` and `keep_superseded: true` keeps the old editions as superseded instead of erasing them. A default request never returns one. `include_superseded` or `as_of` opens it, gated by its own labels. `capabilities.supports.supersedes_mode` is `"retain"`. DELETE is still the only erasure. Rules E1 to E21 of the v0.4 amendment apply; `tests/conformance/CASES.md` lists the cases.
 
 ## Ingest (contract v0.3, optional)
 

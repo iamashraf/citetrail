@@ -86,8 +86,16 @@ def ground(backend: BundleBackend, request: dict, rail=rails.check) -> dict:
     limit = min(request.get("max_items") or MAX_ITEMS, MAX_ITEMS)  # clamped, never rejected
     if len(result.citations) > limit:
         response["notes"] = ["truncated"]
+    citations = result.citations
+    # E21 is a host rule; sorting here as well is harmless: newest first, then the cut
+    if request.get("include_superseded") and not as_of:
+        citations = sorted(
+            sorted(citations, key=lambda c: c.document),
+            key=lambda c: c.effective_date,
+            reverse=True,
+        )
     seen = set()
-    for c in result.citations[:limit]:
+    for c in citations[:limit]:
         text = normalise(c.text)
         eid = evidence_id(c.path or c.document, c.effective_date)
         if eid in seen:  # ids are unique within a response
@@ -103,6 +111,7 @@ def ground(backend: BundleBackend, request: dict, rail=rails.check) -> dict:
                 "labels": list(c.labels),
                 "effective_date": c.effective_date,
                 "superseded_by": c.superseded_by,
+                "valid_until": c.valid_until,
             }
         )
     return response

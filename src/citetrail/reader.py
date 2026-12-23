@@ -4,7 +4,7 @@ import re
 from datetime import UTC, date, datetime
 
 from citetrail import telemetry
-from citetrail.bundle import Bundle, Concept, concept_labels, edition_date, is_stale
+from citetrail.bundle import Bundle, Concept, concept_labels, edition_date, is_stale, valid_until
 
 
 def visible(concept: Concept, labels: frozenset[str]) -> bool:
@@ -24,14 +24,16 @@ class Reader:
     def __init__(self, bundle: Bundle):
         self.bundle = bundle
 
-    def listing(self, text: str, path: str, labels: frozenset[str]) -> str:
-        """Link lines, without those that point at concepts this caller may not see."""
+    def listing(
+        self, text: str, path: str, labels: frozenset[str], past: bool, as_of: date | None
+    ) -> str:
+        """Link lines, without those that point at editions this caller may not be served."""
         lines = []
         for line in text.splitlines():
             link = re.search(r"\]\(([^)]+)\)", line)
             target = link and self.bundle.resolve(link[1], path)
             concept = self.bundle.concepts.get(target) if target else None
-            if not concept or visible(concept, labels):
+            if not concept or self.servable(concept, labels, past, as_of):
                 lines.append(line)
         return "\n".join(lines)
 
@@ -52,13 +54,48 @@ class Reader:
         start = edition_date(concept)
         if start is None or start > as_of:
             return False
-        newer = self.bundle.concepts.get(
-            self.bundle.resolve(str(concept.meta.get("superseded_by", "")), concept.path) or ""
-        )
+        newer = self._successor(concept)
         if newer and not visible(newer, labels):
             return False
-        end = newer and edition_date(newer)
-        return not end or end > as_of
+        end = self.end(concept)
+        if not end:  # superseded with no end known (a seed document): never in force (E9, E13)
+            return not (
+                concept.meta.get("superseded_by") or concept.meta.get("x-synapse-superseded_by")
+            )
+        return end > as_of
+
+    def end(self, concept: Concept) -> date | None:
+        """Where an edition stops: its stored valid_until (D2), else its successor's start."""
+        newer = self._successor(concept)
+        return valid_until(concept) or (edition_date(newer) if newer else None)
+
+    def _successor(self, concept: Concept) -> Concept | None:
+        path = self.bundle.resolve(str(concept.meta.get("superseded_by", "")), concept.path)
+        return self.bundle.concepts.get(path or "")
+
+    def servable(
+        self, concept: Concept, labels: frozenset[str], past: bool, as_of: date | None
+    ) -> bool:
+        """THE edition rule, for every read path: may this caller be served this edition now?
+
+        Labels first (its own), then the date (not yet effective on as_of is nothing), then a
+        superseded edition only when its successor is open to the caller too (D7) and the request
+        asked for the past or it was in force on as_of.
+        """
+        if not self.listed(concept, labels, as_of):
+            return False
+        if concept.meta.get("status") != "deprecated":
+            return True
+        newer = self._successor(concept)
+        if newer and not visible(newer, labels):  # a narrowed successor must not leave it wider
+            return False
+        return past or bool(as_of and self.in_force(concept, as_of, labels))
+
+    @staticmethod
+    def listed(concept: Concept, labels: frozenset[str], as_of: date | None) -> bool:
+        """Open to this caller and, with as_of, already effective on that date."""
+        start = edition_date(concept)
+        return visible(concept, labels) and not (as_of and (start is None or start > as_of))
 
     def open(
         self,
@@ -72,20 +109,16 @@ class Reader:
         """The text the model sees for target; read and trace record what happened."""
         path = self.find(target, read)
         if path in self.bundle.indexes:
-            return self._open_index(path, labels, trace)
+            return self._open_index(path, labels, past, as_of, trace)
         concept = self.bundle.concepts.get(path) if path else None
-        # with as_of, an edition not yet effective on that date does not exist for this call
-        start = edition_date(concept) if concept else None
-        hidden = bool(as_of and (start is None or start > as_of))
-        if path is None or not concept or not visible(concept, labels) or hidden:
+        if path is None or not concept or not self.listed(concept, labels, as_of):
             trace.append(f"could not open {target}")
             return f"No such file: {target}"
         # the target is model text; only a visible path that resolved to a bundle file is recorded
         telemetry.record({"citetrail.path": path})
         # an old edition opens when the host allowed it or it was in force on as_of
-        old_ok = past or bool(as_of and self.in_force(concept, as_of, labels))
         note = ""
-        if concept.meta.get("status") == "deprecated" and not old_ok:
+        if not self.servable(concept, labels, past, as_of):
             swap = self._replacement(concept, labels, as_of)
             if swap is None:
                 trace.append(f"refused superseded {path}")
@@ -105,17 +138,19 @@ class Reader:
         if concept.meta.get("status") == "deprecated":
             note = "SUPERSEDED EDITION. Use only for the period it names.\n"
         read[path] = concept
-        related = self.listing(concept.meta.get("x-related", ""), path, labels)
+        related = self.listing(concept.meta.get("x-related", ""), path, labels, past, as_of)
         telemetry.record({"citetrail.offered": self.offered(related, path)})
         return (
             f"{note}File /{path} (effective {concept.meta.get('x-synapse-effective_date')}):\n"
             f"{concept.body}\nRelated:\n{related}"
         )
 
-    def _open_index(self, path: str, labels: frozenset[str], trace: list[str]) -> str:
+    def _open_index(
+        self, path: str, labels: frozenset[str], past: bool, as_of: date | None, trace: list[str]
+    ) -> str:
         telemetry.record({"citetrail.path": path})
         trace.append(f"opened {path}")
-        listing = self.listing(self.bundle.indexes[path], path, labels)
+        listing = self.listing(self.bundle.indexes[path], path, labels, past, as_of)
         telemetry.record({"citetrail.offered": self.offered(listing, path)})
         return f"File /{path}:\n{listing}"
 
@@ -130,11 +165,9 @@ class Reader:
         while True:
             newer = self.bundle.resolve(str(concept.meta.get("superseded_by", "")), concept.path)
             nxt = self.bundle.concepts.get(newer) if newer else None
-            if newer is None or newer in seen or not nxt or not visible(nxt, labels):
+            if newer is None or newer in seen or not nxt or not self.listed(nxt, labels, as_of):
                 return None
-            if nxt.meta.get("status") != "deprecated" or (
-                as_of and self.in_force(nxt, as_of, labels)
-            ):
+            if self.servable(nxt, labels, False, as_of):
                 return newer, nxt
             seen.add(newer)
             concept = nxt
