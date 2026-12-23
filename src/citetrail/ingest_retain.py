@@ -5,6 +5,7 @@ revision was a retain PUT (keep_superseded true). Its tombstone keeps supersedes
 effective_date, so the history it named survives its withdrawal (E17).
 """
 
+import json
 from pathlib import Path
 
 from citetrail import bundle as okf
@@ -87,6 +88,33 @@ def labels_ok(manifest: dict, doc_id: str, record: dict, keep: list[str]) -> Non
             raise invalid("labels")
 
 
+LINKS = "seed-links.json"  # {id: superseded_by}, provider-internal: never listed, never built
+
+
+def seed_links(source: Path) -> dict[str, str]:
+    """The links of seeds that were unrouted while front matter superseded them. Older
+    generations have no such file."""
+    try:
+        return json.loads((source / LINKS).read_text())
+    except FileNotFoundError:
+        return {}
+
+
+def links_after_delete(source: Path, doc_id: str, entry: dict | None, reason: str) -> dict:
+    """The seed links once doc_id is deleted. Unrouting such a seed keeps its link, so a later
+    PUT is 409 superseded, never a current edition beside its successor. A tombstone replaces it.
+    The link stays if the successor goes: rev 7 says an edition never becomes current again."""
+    links = seed_links(source)
+    path = source / f"{doc_id}.md"
+    if reason == "withdrawn":
+        links.pop(doc_id, None)
+    elif entry is None and path.exists():
+        meta, _ = okf.split_front_matter(path.read_bytes().decode())
+        if meta.get("superseded_by"):
+            links[doc_id] = meta["superseded_by"]
+    return links
+
+
 def seed_entry(source: Path, doc_id: str, record: dict, sha: str) -> dict | None:
     """A PUT of a seed (a source file, no manifest entry) that front matter supersedes.
 
@@ -95,13 +123,15 @@ def seed_entry(source: Path, doc_id: str, record: dict, sha: str) -> dict | None
     """
     path = source / f"{doc_id}.md"
     if not path.exists():
+        if doc_id in seed_links(source):  # unrouted earlier: the file is gone, the link is not
+            raise Rejected(409, "superseded")
         return None
     meta, body = okf.split_front_matter(path.read_bytes().decode())
     if not meta.get("superseded_by"):
         return None
     mine, text = okf.split_front_matter(source_text(record))
     kept = {k: v for k, v in meta.items() if k not in ("superseded_by", "valid_until")}
-    if (kept, body, record["revision"]) != (mine, text, 1):  # a seed is revision 1
+    if (kept, body, record["revision"], record["supersedes"]) != (mine, text, 1, []):  # revision 1
         raise Rejected(409, "superseded")
     return {
         "revision": record["revision"], "state": "indexed", "record_sha256": sha,

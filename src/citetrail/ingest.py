@@ -123,6 +123,7 @@ class Store:
         manifest: dict,
         edit: Callable[[dict, str], None],
         dry_run: bool = False,
+        links: dict | None = None,
     ) -> None:
         """Stage, render and load-check, then commit once and publish the bundle.
 
@@ -130,6 +131,7 @@ class Store:
         run stops after the load check. Any failure leaves the old generation and bundle.
         """
         previous = self.source.resolve()
+        links = retain.seed_links(self.source) if links is None else links
         gen = self.gens.stage(changes)
         final, created = None, False
         try:
@@ -141,6 +143,8 @@ class Store:
             if not dry_run:
                 edit(manifest, fresh.index_version)
                 write_file(gen / "manifest.json", json.dumps(manifest, sort_keys=True).encode())
+                if links:
+                    write_file(gen / retain.LINKS, json.dumps(links, sort_keys=True).encode())
                 fsync_dir(gen)
                 self.gens.commit(gen)
                 okf.publish(self.out, final)
@@ -289,7 +293,8 @@ class Store:
                     m[doc_id] = _tombstone(entry, _stamp(), version)
 
             gone = (self.source / f"{doc_id}.md").exists()  # removing a file cannot break a build
-            self._transact({doc_id: None} if gone else {}, manifest, edit)
+            links = retain.links_after_delete(self.source, doc_id, entry, reason)
+            self._transact({doc_id: None} if gone else {}, manifest, edit, links=links)
             if reason == "unrouted":
                 return {"id": doc_id, "revision": 0, "state": "unrouted",
                         "index_version": self.bundle.index_version}, "applied"  # fmt: skip

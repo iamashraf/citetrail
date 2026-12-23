@@ -36,5 +36,8 @@ elif point == "after_commit":
     generations.Generations.commit = then_die(real["commit"])
 elif point == "after_publish":
     okf.publish = then_die(real["publish"])
+if len(sys.argv) > 3 and sys.argv[3] == "unroute":  # a seed document that front matter supersedes
+    store.withdraw("fees-sa", "unrouted")
+    sys.exit(0)
 text = "# New fees\n\nThe late payment fee is £12.\n"
 store.put("fees-new", body(text, supersedes=["fees-old"]))
