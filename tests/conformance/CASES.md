@@ -40,7 +40,7 @@ The runner does not exist yet (review item S12). Do not freeze 1.0 until it pass
 | Batch PUT | Not needed: an edition is one PUT with supersedes |
 | supersedes_mode (keep the old edition as deprecated) | Later, additive |
 
-## Contract v0.4 rev 5: retained editions (E-01 to E-67)
+## Contract v0.4 rev 7: retained editions (E-01 to E-74)
 
 Hash vector with keep_superseded true: the v0.3 record of I2 (labels sorted) plus supersedes [fees-cards-2025] and keep_superseded true has record_sha256 2851ed56c2cceba91d6d4b468c0a8a6cd27d6a293a56d60b34057fe0b8d9df58 (canonical JSON `{"effective_date":"2026-01-01","id":"fees-cards-2026","keep_superseded":true,"labels":["public","verified"],"supersedes":["fees-cards-2025"],"text":"# Card fees\n\nThe late payment fee is £12.\n"}`). With keep_superseded false or absent the hash is the v0.3 one.
 
@@ -51,4 +51,7 @@ Run by `tests/conformance/test_v04_*.py`. Each pytest name starts with its case 
 | `test_v04_write.py` | E-01, E-03, E-11 to E-29, E-36, E-39, E-40 | pass |
 | `test_v04_restore.py` | E-45, E-48 to E-54, E-62, E-63, E-65, E-66 | pass |
 | `test_v04_read.py` | E-04 to E-10, E-15, E-21 to E-27, E-34, E-35, E-38, E-46, E-49, E-66, evidence fields | pass |
-| `test_v04_skipped.py` | E-02, E-30, E-31, E-37 (async); E-32, E-33, E-42 to E-44, E-56 to E-61 (host); E-41, E-64, E-67 (optional); E-47, E-55 (S11, not in this branch) | skipped, each with its reason |
+| `test_v04_rev7.py` | E-69, E-73, E-74, S12 (not score gated) | pass |
+| `test_v04_skipped.py` | E-02, E-30, E-31, E-37, E-72 (async or no pending revisions); E-32, E-33, E-42 to E-44, E-56 to E-61, E-70 (host); E-41, E-64, E-67 (optional); E-47, E-55, E-68 (no queue, so S11 never triggers; not score gated) | skipped, each with its reason |
+
+E-71 is in `test_v04_restore.py`. A seed edition whose successor is in the bundle reports a derived `valid_until` and is returned for `as_of` (E13 allows a seed a known end); E-38's "valid_until null" row holds when the successor is gone. Evidence for `include_superseded` is sorted newest first by the provider as well (E21 is a host rule; this is extra and harmless).

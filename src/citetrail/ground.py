@@ -87,7 +87,8 @@ def ground(backend: BundleBackend, request: dict, rail=rails.check) -> dict:
     if len(result.citations) > limit:
         response["notes"] = ["truncated"]
     citations = result.citations
-    if request.get("include_superseded") and not as_of:  # E21: newest first, then the cut
+    # E21 is a host rule; sorting here as well is harmless: newest first, then the cut
+    if request.get("include_superseded") and not as_of:
         citations = sorted(
             sorted(citations, key=lambda c: c.document),
             key=lambda c: c.effective_date,

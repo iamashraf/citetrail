@@ -3,6 +3,8 @@ unroute cases (E-45, E-48 to E-54, E-62 to E-66)."""
 
 import json
 
+import pytest
+
 from citetrail.ingest import Store
 from citetrail.reader import Reader
 from retain_support import A, B, C, doc, failure, put, put_retain, retain
@@ -129,3 +131,43 @@ def test_e66_an_unrouted_successor_leaves_a_dangling_link_and_then_v03_behaviour
 
 def test_the_manifest_never_holds_text_for_a_retained_edition(ab):
     assert "CANARY" not in json.dumps(ab._manifest())
+
+
+def _e40(store):
+    """E-40 lineage: B names A, C names A and B."""
+    put(store, A)
+    put_retain(store, B, A)
+    put_retain(store, C, A, B)
+
+
+@pytest.mark.parametrize("order", [(A, B), (B, A)])
+def test_e71_a_restore_recomputes_every_held_edition_whatever_the_order(store, order):
+    _e40(store)
+    store.withdraw(B, "unrouted")
+    store.withdraw(A, "unrouted")
+    for name in order:
+        store.put(name, doc(name))
+    a, b = state(store, A), state(store, B)
+    assert (a["superseded_by"], a["valid_until"]) == (B, "2026-01-01")
+    assert (b["superseded_by"], b["valid_until"]) == (C, "2026-12-01")
+    for as_of, only in (("2025-06-01", A), ("2026-06-01", B)):
+        ended = {n: store.get(n)["valid_until"] for n in (A, B)}
+        live = [n for n, e in ((A, "2025-01-01"), (B, "2026-01-01")) if e <= as_of < ended[n]]
+        assert live == [only]
+
+
+def test_e71_the_recompute_leaves_text_and_hash_alone_and_changes_the_index_once(store):
+    _e40(store)
+    store.withdraw(B, "unrouted")
+    store.withdraw(A, "unrouted")
+    store.put(A, doc(A))  # A now ends at C (B is gone)
+    assert state(store, A)["valid_until"] == "2026-12-01"
+    first = state(store, A)["record_sha256"]
+    before = store.bundle.index_version
+    store.put(B, doc(B))
+    assert store.bundle.index_version != before
+    assert (
+        state(store, A)["valid_until"] == "2026-01-01" and state(store, A)["record_sha256"] == first
+    )
+    src = (store.source / f"{A}.md").read_text()
+    assert "valid_until: '2026-01-01'" in src and "CANARY-fees-a" in src

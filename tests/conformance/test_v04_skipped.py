@@ -21,8 +21,11 @@ SKIPPED = {
     "E-41": "optional: needs an operator switch for the mode; citetrail's mode is static (D12 met)",
     "E-67": "optional: needs an operator switch for the mode; citetrail's mode is static",
     "E-64": "optional: folder or corpus ids; every citetrail id is a flat stem",
-    "E-47": "S11 shedding and capabilities.load are not in this branch; citetrail declares neither",
-    "E-55": "S11 shedding and capabilities.load are not in this branch; citetrail declares neither",
+    "E-47": "no admission queue, so S11 never triggers (the queue is the async build)",
+    "E-55": "no admission queue, so S11 never triggers (the queue is the async build)",
+    "E-68": "not score gated (score_gated absent); see test_v04_rev7",
+    "E-70": "host case: runs against host fakes, not a provider",
+    "E-72": "async case; citetrail has no pending revisions",
 }
 
 

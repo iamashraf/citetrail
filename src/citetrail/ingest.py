@@ -213,7 +213,8 @@ class Store:
                     raise Rejected(409, "revision_conflict")
             retain.later_revision(current, record)
             keep: list[str] = []
-            ended = None if current else retain.restore(manifest, doc_id, record)
+            restored = None if current else retain.restore(manifest, doc_id, record)
+            ended, relinks = restored if restored else (None, {})
             old = record["supersedes"]
             if record["keep_superseded"]:
                 keep, withdrawn = retain.retain_targets(manifest, doc_id, record)
@@ -232,6 +233,8 @@ class Store:
                 now = _stamp()
                 for each in old:
                     m[each] = _tombstone(m.get(each), now, version)
+                for each, (by, until) in relinks.items():
+                    m[each] |= {"superseded_by": by, "valid_until": until, "updated_at": now}
                 for each in keep:
                     m[each] |= {
                         "superseded_by": doc_id, "valid_until": record["effective_date"],
@@ -246,12 +249,11 @@ class Store:
                 doc_id: source_text(record, ended),
                 **dict.fromkeys(old),
             }
-            for each in keep:
-                changes[each] = retain.ended_source(
-                    (self.source / f"{each}.md").read_bytes().decode(),
-                    doc_id,
-                    record["effective_date"],
-                )
+            for each, (by, until) in (
+                {k: (doc_id, record["effective_date"]) for k in keep} | relinks
+            ).items():
+                text = (self.source / f"{each}.md").read_bytes().decode()
+                changes[each] = retain.ended_source(text, by, until)
             self._transact(changes, manifest, edit, dry_run)
             if dry_run:
                 return self._state(doc_id, entry), "valid"

@@ -85,8 +85,14 @@ def labels_ok(manifest: dict, doc_id: str, record: dict, keep: list[str]) -> Non
             raise invalid("labels")
 
 
-def restore(manifest: dict, doc_id: str, record: dict) -> tuple[str, str] | None:
-    """E17: (successor, valid_until) for a PUT of an id a retain record names and none holds."""
+Link = tuple[str, str]  # (successor id, valid_until)
+
+
+def restore(manifest: dict, doc_id: str, record: dict) -> tuple[Link, dict[str, Link]] | None:
+    """E17: the link of a PUT of an id a retain record names and none holds, and the links of
+    the other held editions that record names whose own links change (rev 7: sorted by
+    effective_date, each ends where the next starts, the last where the naming record starts).
+    """
     by = immediate(manifest, doc_id)
     if by is None:
         return None
@@ -94,7 +100,20 @@ def restore(manifest: dict, doc_id: str, record: dict) -> tuple[str, str] | None
         raise invalid("supersedes")
     if live(manifest[by]) and not set(manifest[by]["labels"]) <= set(record["labels"]):
         raise invalid("labels")
-    return by, manifest[by]["effective_date"]
+    held_by_it = [
+        (manifest[t]["effective_date"], t)
+        for t in manifest[by]["supersedes"]
+        if t != doc_id and live(manifest.get(t)) and manifest[t].get("superseded_by")
+    ]
+    group = sorted([(record["effective_date"], doc_id), *held_by_it])
+    ends = [*group[1:], (manifest[by]["effective_date"], by)]
+    links = {t: (nxt, until) for (_, t), (until, nxt) in zip(group, ends, strict=True)}
+    mine = links.pop(doc_id)
+    return mine, {
+        t: link
+        for t, link in links.items()
+        if link != (manifest[t]["superseded_by"], manifest[t]["valid_until"])
+    }
 
 
 def ended_source(text: str, by: str, until: str) -> str:
