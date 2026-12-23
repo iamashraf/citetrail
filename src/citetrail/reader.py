@@ -44,14 +44,19 @@ class Reader:
         bases = ["index.md", *read, *self.bundle.indexes]
         return next((p for b in bases if (p := self.bundle.resolve(target, b))), None)
 
-    def in_force(self, concept: Concept, as_of: date) -> bool:
-        """Effective by as_of and not yet replaced by then."""
+    def in_force(self, concept: Concept, as_of: date, labels: frozenset[str]) -> bool:
+        """Effective by as_of and not yet replaced by then.
+
+        A successor the caller cannot see counts as replacing it: its date must not leak.
+        """
         start = edition_date(concept)
         if start is None or start > as_of:
             return False
         newer = self.bundle.concepts.get(
             self.bundle.resolve(str(concept.meta.get("superseded_by", "")), concept.path) or ""
         )
+        if newer and not visible(newer, labels):
+            return False
         end = newer and edition_date(newer)
         return not end or end > as_of
 
@@ -78,13 +83,18 @@ class Reader:
         # the target is model text; only a visible path that resolved to a bundle file is recorded
         telemetry.record({"citetrail.path": path})
         # an old edition opens when the host allowed it or it was in force on as_of
-        old_ok = past or bool(as_of and self.in_force(concept, as_of))
+        old_ok = past or bool(as_of and self.in_force(concept, as_of, labels))
         note = ""
         if concept.meta.get("status") == "deprecated" and not old_ok:
-            swap = self._replacement(concept, labels)
+            swap = self._replacement(concept, labels, as_of)
             if swap is None:
                 trace.append(f"refused superseded {path}")
-                return f"/{path} is superseded and the question is not about the past."
+                why = (
+                    f"was not in force on {as_of}"
+                    if as_of
+                    else "and the question is not about the past"
+                )
+                return f"/{path} is superseded {why}."
             newer, replacement = swap
             trace.append(f"{path} is superseded, opened {newer} instead")
             note = f"/{path} is superseded; this is its replacement.\n"
@@ -109,10 +119,22 @@ class Reader:
         telemetry.record({"citetrail.offered": self.offered(listing, path)})
         return f"File /{path}:\n{listing}"
 
-    def _replacement(self, concept: Concept, labels: frozenset[str]) -> tuple[str, Concept] | None:
-        """The visible edition that replaces a superseded one, with its path."""
-        newer = self.bundle.resolve(str(concept.meta.get("superseded_by", "")), concept.path)
-        replacement = self.bundle.concepts.get(newer) if newer else None
-        if newer is None or not replacement or not visible(replacement, labels):
-            return None
-        return newer, replacement
+    def _replacement(
+        self, concept: Concept, labels: frozenset[str], as_of: date | None
+    ) -> tuple[str, Concept] | None:
+        """Follow superseded_by to the first visible edition that is current or in force on as_of.
+
+        None when a hop is missing, hidden from the caller, or loops back.
+        """
+        seen = {concept.path}
+        while True:
+            newer = self.bundle.resolve(str(concept.meta.get("superseded_by", "")), concept.path)
+            nxt = self.bundle.concepts.get(newer) if newer else None
+            if newer is None or newer in seen or not nxt or not visible(nxt, labels):
+                return None
+            if nxt.meta.get("status") != "deprecated" or (
+                as_of and self.in_force(nxt, as_of, labels)
+            ):
+                return newer, nxt
+            seen.add(newer)
+            concept = nxt
