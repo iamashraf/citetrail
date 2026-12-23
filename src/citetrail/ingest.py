@@ -214,6 +214,8 @@ class Store:
                     raise Rejected(409, "stale_revision")
                 if same:
                     raise Rejected(409, "revision_conflict")
+            elif seed := retain.seed_entry(self.source, doc_id, record, sha):
+                return self._state(doc_id, seed), "noop"  # a superseded seed is immutable
             retain.later_revision(current, record)
             keep: list[str] = []
             restored = None if current else retain.restore(manifest, doc_id, record)
