@@ -160,7 +160,7 @@ def test_int_the_script_over_mtls_reads_cert_paths_and_prints_none(serve, pki, t
     from citetrail.server import tls_context
 
     ctx = tls_context(pki.server.crt, pki.server.key, pki.ca)
-    _, _, url = serve(FakeModel(), tls=ctx)
+    _, _, url = serve(FakeModel(), tls=ctx, queue_max=8)  # 2 callers at once, 1 slot: queue them
     token_file = tmp_path / "t"
     token_file.write_text(TOKEN)
     args = ["--url", url, "--token-file", str(token_file), "--ca", pki.ca, "--cert",
