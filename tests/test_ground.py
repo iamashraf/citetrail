@@ -174,7 +174,8 @@ def test_int_audience_and_labels_both_count_as_labels(backend_for):
         ({"as_of": "2023-12-31"}, OLDER, "£10", False),  # day before any edition
         ({"as_of": "2024-01-01"}, OLDER, "£10", True),  # first day in force
         ({"as_of": "2025-01-01"}, OLDER, "£10", False),  # replaced that day
-        ({"as_of": "2025-01-01", "include_superseded": True}, OLDER, "£10", True),
+        # E11: with as_of, include_superseded adds nothing, so the replaced edition stays shut
+        ({"as_of": "2025-01-01", "include_superseded": True}, OLDER, "£10", False),
     ],
 )
 def test_int_editions(backend_for, extra, opens, fee, found):

@@ -208,7 +208,7 @@ def test_a_missing_or_unknown_audience_is_open_to_nobody(bundle, label):
 
 def other_listing(bundle, tier):
     return Reader(bundle).listing(
-        bundle.indexes["products/index.md"], "products/index.md", TIER_LABELS[tier]
+        bundle.indexes["products/index.md"], "products/index.md", TIER_LABELS[tier], False, None
     )
 
 

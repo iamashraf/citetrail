@@ -103,6 +103,7 @@ def ground(backend: BundleBackend, request: dict, rail=rails.check) -> dict:
                 "labels": list(c.labels),
                 "effective_date": c.effective_date,
                 "superseded_by": c.superseded_by,
+                "valid_until": c.valid_until,
             }
         )
     return response
