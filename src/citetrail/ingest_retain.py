@@ -5,8 +5,11 @@ revision was a retain PUT (keep_superseded true). Its tombstone keeps supersedes
 effective_date, so the history it named survives its withdrawal (E17).
 """
 
+import json
+from pathlib import Path
+
 from citetrail import bundle as okf
-from citetrail.ingest_record import Rejected, invalid
+from citetrail.ingest_record import Rejected, invalid, source_text
 
 
 def live(entry: dict | None) -> bool:
@@ -83,6 +86,76 @@ def labels_ok(manifest: dict, doc_id: str, record: dict, keep: list[str]) -> Non
     for target in {*keep, *direct}:
         if not mine <= set(manifest[target]["labels"]):
             raise invalid("labels")
+
+
+LINKS = "seed-links.json"  # {id: superseded_by}, provider-internal: never listed, never built
+
+
+def seed_links(source: Path) -> dict[str, str]:
+    """The links of seeds that were unrouted while front matter superseded them. Older
+    generations have no such file."""
+    try:
+        links = json.loads((source / LINKS).read_bytes())
+    except FileNotFoundError:
+        return {}
+    except ValueError:  # truncated or not UTF-8: say so, never echo it
+        links = None
+    if not isinstance(links, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in links.items()
+    ):
+        raise ValueError(f"{LINKS} is not a map of ids to ids: restore it from a backup")
+    return links
+
+
+def links_after_delete(source: Path, doc_id: str, entry: dict | None, reason: str) -> dict:
+    """The seed links once doc_id is deleted. Unrouting such a seed keeps its link, so a later
+    PUT is 409 superseded, never a current edition beside its successor. A tombstone replaces it.
+    The link stays if the successor goes: rev 7 says an edition never becomes current again."""
+    links = seed_links(source)
+    path = source / f"{doc_id}.md"
+    if reason == "withdrawn":
+        links.pop(doc_id, None)
+    elif entry is None and path.exists():
+        meta, _ = okf.split_front_matter(path.read_bytes().decode())
+        if meta.get("superseded_by"):
+            links[doc_id] = meta["superseded_by"]
+    return links
+
+
+def tombstone(entry: dict | None, now: str, version: str) -> dict:
+    if entry and entry["state"] == "withdrawn":
+        return entry
+    kept = (  # a retain record keeps what E17 needs to restore the editions it named
+        {k: entry[k] for k in ("supersedes", "effective_date")} if held(entry) and entry else {}
+    )
+    return {
+        "revision": entry["revision"] if entry else 0, "state": "withdrawn",
+        "withdrawn_at": now, "updated_at": now, "withdrawn_index_version": version, **kept,
+    }  # fmt: skip
+
+
+def seed_entry(source: Path, doc_id: str, record: dict, sha: str) -> dict | None:
+    """A PUT of a seed (a source file, no manifest entry) that front matter supersedes.
+
+    Rev 7: a superseded edition is immutable. An exact repeat is a noop, anything else 409, so a
+    plain PUT can never drop the link and make an old edition current. None: not such a seed.
+    """
+    path = source / f"{doc_id}.md"
+    if not path.exists():
+        if doc_id in seed_links(source):  # unrouted earlier: the file is gone, the link is not
+            raise Rejected(409, "superseded")
+        return None
+    meta, body = okf.split_front_matter(path.read_bytes().decode())
+    if not meta.get("superseded_by"):
+        return None
+    mine, text = okf.split_front_matter(source_text(record))
+    kept = {k: v for k, v in meta.items() if k not in ("superseded_by", "valid_until")}
+    if (kept, body, record["revision"], record["supersedes"]) != (mine, text, 1, []):  # revision 1
+        raise Rejected(409, "superseded")
+    return {
+        "revision": record["revision"], "state": "indexed", "record_sha256": sha,
+        "content_sha256": record["content_sha256"], "superseded_by": meta["superseded_by"],
+    }  # fmt: skip
 
 
 Link = tuple[str, str]  # (successor id, valid_until)

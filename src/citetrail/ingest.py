@@ -34,7 +34,6 @@ from citetrail.ingest_record import (
     record_sha256,
     source_text,
 )
-from citetrail.ingest_retain import held
 
 WAIT_S = 10.0  # how long a write waits for the lock before 503 busy
 PAGE = 100
@@ -43,18 +42,6 @@ REASONS = ("withdrawn", "unrouted")
 
 def _stamp() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
-
-
-def _tombstone(entry: dict | None, now: str, version: str) -> dict:
-    if entry and entry["state"] == "withdrawn":
-        return entry
-    kept = (  # a retain record keeps what E17 needs to restore the editions it named
-        {k: entry[k] for k in ("supersedes", "effective_date")} if held(entry) and entry else {}
-    )
-    return {
-        "revision": entry["revision"] if entry else 0, "state": "withdrawn",
-        "withdrawn_at": now, "updated_at": now, "withdrawn_index_version": version, **kept,
-    }  # fmt: skip
 
 
 class Store:
@@ -123,6 +110,7 @@ class Store:
         manifest: dict,
         edit: Callable[[dict, str], None],
         dry_run: bool = False,
+        links: dict | None = None,
     ) -> None:
         """Stage, render and load-check, then commit once and publish the bundle.
 
@@ -130,6 +118,7 @@ class Store:
         run stops after the load check. Any failure leaves the old generation and bundle.
         """
         previous = self.source.resolve()
+        links = retain.seed_links(self.source) if links is None else links
         gen = self.gens.stage(changes)
         final, created = None, False
         try:
@@ -141,6 +130,8 @@ class Store:
             if not dry_run:
                 edit(manifest, fresh.index_version)
                 write_file(gen / "manifest.json", json.dumps(manifest, sort_keys=True).encode())
+                if links:
+                    write_file(gen / retain.LINKS, json.dumps(links, sort_keys=True).encode())
                 fsync_dir(gen)
                 self.gens.commit(gen)
                 okf.publish(self.out, final)
@@ -178,6 +169,7 @@ class Store:
         """Finish what a crash left, then rebuild the bundle from the committed generation."""
         with bundle_lock(self.out):
             self.gens.adopt()
+            retain.seed_links(self.source)  # refuse to start on a bad link file
             okf.sweep(self.out)
             okf.build(self.source, self.out)
             self.bundle = Bundle(self.out)
@@ -214,6 +206,8 @@ class Store:
                     raise Rejected(409, "stale_revision")
                 if same:
                     raise Rejected(409, "revision_conflict")
+            elif seed := retain.seed_entry(self.source, doc_id, record, sha):
+                return self._state(doc_id, seed), "noop"  # a superseded seed is immutable
             retain.later_revision(current, record)
             keep: list[str] = []
             restored = None if current else retain.restore(manifest, doc_id, record)
@@ -235,7 +229,7 @@ class Store:
             def edit(m: dict, version: str) -> None:
                 now = _stamp()
                 for each in old:
-                    m[each] = _tombstone(m.get(each), now, version)
+                    m[each] = retain.tombstone(m.get(each), now, version)
                 for each, (by, until) in relinks.items():
                     m[each] |= {"superseded_by": by, "valid_until": until, "updated_at": now}
                 for each in keep:
@@ -284,10 +278,11 @@ class Store:
                 if reason == "unrouted":
                     m.pop(doc_id, None)
                 else:
-                    m[doc_id] = _tombstone(entry, _stamp(), version)
+                    m[doc_id] = retain.tombstone(entry, _stamp(), version)
 
             gone = (self.source / f"{doc_id}.md").exists()  # removing a file cannot break a build
-            self._transact({doc_id: None} if gone else {}, manifest, edit)
+            links = retain.links_after_delete(self.source, doc_id, entry, reason)
+            self._transact({doc_id: None} if gone else {}, manifest, edit, links=links)
             if reason == "unrouted":
                 return {"id": doc_id, "revision": 0, "state": "unrouted",
                         "index_version": self.bundle.index_version}, "applied"  # fmt: skip

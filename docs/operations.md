@@ -49,7 +49,7 @@ export CITETRAIL_WRITE_TOKEN=$(openssl rand -hex 16)
 uv run citetrail serve --source data/source --tls-ingest-san spiffe://example.org/ns/synapse/sa/ingest ...
 ```
 
-- Documents live in `--source` (default `data/source`, not in git). The bundle rebuilds from them at start and after each write.
+- Documents live in `--source` (default `data/source`, not in git). The bundle rebuilds from them at start and after each write. Back up `seed-links.json` together with `manifest.json`: it keeps an unrouted seed from coming back current.
 - Over mutual TLS, `--tls-ingest-san` (repeatable) is required. It names who may write. An identity may not be in both `--tls-client-san` and `--tls-ingest-san`.
 - `--ingest-label` (repeatable) limits the labels a document may carry.
 - Rules I1 to I8: `tests/conformance/CASES.md`. Contract: `tests/contract-v0.3.openapi.yaml`.
