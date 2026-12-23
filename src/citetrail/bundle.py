@@ -50,6 +50,14 @@ def check_id(doc_id: str) -> None:
         raise InvalidDocument("id")
 
 
+def _is_date(value: object) -> bool:
+    try:
+        date.fromisoformat(str(value))
+    except ValueError:
+        return False
+    return True
+
+
 def check_document(doc_id: str, meta: dict, text: str) -> None:
     """Raise InvalidDocument(field) unless the id, front matter and body can be built."""
     check_id(doc_id)
@@ -58,6 +66,9 @@ def check_document(doc_id: str, meta: dict, text: str) -> None:
         not isinstance(newer, str) or not DOC_ID.fullmatch(newer) or newer == doc_id
     ):
         raise InvalidDocument("superseded_by")
+    until = meta.get("valid_until")
+    if until is not None and not _is_date(until):
+        raise InvalidDocument("valid_until")
     # a title line, a blank line, then the paragraph that becomes the description; and nothing
     # that could read as front matter or as the generated Related section
     if text.startswith("---") or RELATED in text or not re.match(r"# \S.*\n\n\S", text):
@@ -139,6 +150,7 @@ def _write_concepts(docs: dict[str, Doc], out: Path) -> None:
             "description": doc.description,
         }
         front |= {"tags": tags[stem], "status": "deprecated" if newer else "stable"}
+        named = newer  # kept below even when the successor is withdrawn (E13)
         newer = newer if newer in docs else None  # a withdrawn successor: deprecated, no successor
         if newer:
             front["superseded_by"] = "/" + docs[newer].path
@@ -147,6 +159,9 @@ def _write_concepts(docs: dict[str, Doc], out: Path) -> None:
         front["sources"] = [{"resource": f"urn:synapse-docs:{stem}", "title": doc.title}]
         for key in ("audience", "approved_by", "effective_date"):
             front[f"x-synapse-{key}"] = str(doc.meta.get(key, ""))
+        if named and "valid_until" in doc.meta:  # a retained edition: the pair is always stored
+            front["x-synapse-superseded_by"] = named
+            front["x-synapse-valid_until"] = str(doc.meta["valid_until"])
         if "labels" in doc.meta:
             front["x-synapse-labels"] = doc.meta["labels"]
 
@@ -319,6 +334,14 @@ def edition_date(concept: Concept) -> date | None:
     try:
         return date.fromisoformat(str(concept.meta.get("x-synapse-effective_date")))
     except ValueError:
+        return None
+
+
+def valid_until(concept: Concept) -> date | None:
+    """The stored exclusive end of a retained edition, or None (current, or end unknown)."""
+    try:
+        return date.fromisoformat(str(concept.meta["x-synapse-valid_until"]))
+    except KeyError, ValueError:
         return None
 
 

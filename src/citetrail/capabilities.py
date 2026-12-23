@@ -47,7 +47,7 @@ def capabilities(backend: BundleBackend, max_concurrency: int, store: Store | No
         "p95_ms": None,  # not measured yet
     }  # fmt: skip
     if store is not None:  # absent means read-only, so a 0.2 host sees what it saw before
-        caps["supports"] |= {"ingest": True, "ingest_async": False}
+        caps["supports"] |= {"ingest": True, "ingest_async": False, "supersedes_mode": "retain"}
         caps["limits"] |= {
             "max_document_bytes": store.max_bytes,
             "max_documents": store.max_documents,

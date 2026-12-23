@@ -65,7 +65,9 @@ def _write(ex: Exchange, store: Store, doc_id: str, args: dict, seen: dict) -> t
             seen["revision"] = body["revision"] if type(body.get("revision")) is int else 1
             seen["labels"] = len(body["labels"]) if isinstance(body.get("labels"), list) else 0
         dry = args.get("dry_run", [""])[0] in ("true", "1")
-        state, result = store.put(doc_id, body, dry_run=dry)
+        state, result = store.put(doc_id, body, dry_run=dry, seen=seen)
+        if "retained" in seen:
+            seen["superseded_index_version"] = state["index_version"][:12]
         op = "dry_run" if dry else "put"
     else:
         state, result = store.withdraw(doc_id, args.get("reason", ["withdrawn"])[0])
