@@ -4,6 +4,7 @@ import importlib.util
 import sys
 from pathlib import Path
 
+import httpx
 import pytest
 
 SCRIPTS = Path(__file__).parents[1] / "scripts"
@@ -83,7 +84,12 @@ def test_held_out_paths_are_refused_unless_allowed():
     exp.check_questions([Path("data/eval/answers_tune.jsonl")], False)
 
 
-def test_blocked_ports_are_refused_before_any_call():
+def test_blocked_ports_are_refused_before_any_network_call(monkeypatch):
+    def no_network(*a, **kw):
+        raise AssertionError("a client was created for a blocked port")
+
+    monkeypatch.setattr(exp.httpx, "Client", no_network)
+    monkeypatch.setattr(exp, "refusals", no_network)
     for port in (8000, 8720, 8730, 8740, 8741):
         with pytest.raises(SystemExit, match=f"port {port}"):
             exp.check_host(f"http://127.0.0.1:{port}", {"m"})
@@ -108,3 +114,40 @@ def test_reproduction_ignores_deadline_rows(tmp_path):
         {"id": "c", "outcome": "correct"},
     ]
     assert exp.reproduces(rows, ref) == ["b"]
+
+
+def machine(swap_mb=1000):
+    def run(cmd):
+        if cmd[0] == "sysctl":
+            return f"total = 19456.00M  used = {swap_mb}.00M  free = 1.00M  (encrypted)"
+        return "(page size of 16384 bytes)\nPages free: 100.\nPages speculative: 10.\n"
+
+    return run
+
+
+def ps(models):
+    body = {"models": [{"name": n, "size": s} for n, s in models.items()]}
+    return httpx.Client(
+        base_url="http://x", transport=httpx.MockTransport(lambda r: httpx.Response(200, json=body))
+    )
+
+
+def test_refusals_swap_above_the_limit_and_a_foreign_heavy_model():
+    host = load("latency_host")
+    assert host.refusals(ps({"m": 12 * 10**9}), {"m"}, machine()) == []
+    assert "swap used 18000 MB" in host.refusals(ps({}), {"m"}, machine(18000))[0]
+    why = host.refusals(ps({"other": 9 * 10**9, "tiny": 10**9}), {"m"}, machine())
+    assert len(why) == 1 and "another heavy model is loaded: other" in why[0]
+
+
+def test_the_deadline_passes_through_timed_and_zero_means_none():
+    seen = []
+
+    class Backend:
+        def answer(self, question, **kw):
+            seen.append(kw)
+
+    for ms, want in ((2300, 2300), (0, None)):
+        timed = exp.Timed(Backend(), ms)
+        timed.answer("q", tier="verified")
+        assert seen[-1] == {"deadline_ms": want, "tier": "verified"} and timed.answer_ms >= 0

@@ -80,13 +80,11 @@ def check_questions(paths: list[Path], allow_sealed: bool) -> None:
 
 def check_host(base_url: str, models: set[str]) -> None:
     """Exit unless it is safe to put a heavy job on this host."""
-    why = []
-    if (port := httpx.URL(base_url).port) in BLOCKED_PORTS:
-        why.append(f"port {port} belongs to another provider")
+    if (port := httpx.URL(base_url).port) in BLOCKED_PORTS:  # before any client exists
+        sys.exit(f"refused: port {port} belongs to another provider")
     with httpx.Client(base_url=base_url) as http:
-        why += refusals(http, models)
-    if why:
-        sys.exit("refused: " + "; ".join(why))
+        if why := refusals(http, models):
+            sys.exit("refused: " + "; ".join(why))
 
 
 def span_of(recorder: Recorder) -> str | None:
