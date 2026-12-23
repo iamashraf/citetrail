@@ -118,6 +118,8 @@ Corpus: 33 fictional bank documents (`corpus/synapse-docs`). Questions: 236 tune
 | `embed_model` | `nomic-embed-text` | Search by meaning. Leave out for BM25 only |
 | `keep_alive` | `"30m"` (code default) | How long Ollama keeps a model loaded |
 | `retrieve_k` | `4` | Files shown to the model |
+| `scope_gate` | `false` | One short call before the main one declines own-records, action and other-organisation questions (`refused`) |
+| `span_judge` | `false` | One short call after an answer drops it when the quote leaves part of the question open (`not_in_corpus`) |
 | `num_ctx` | `16384` | Model context size |
 | `--max-concurrency` | `2` | `serve` flag: requests in the model at once |
 

@@ -1,6 +1,6 @@
 """Retrieve-first: search, then ONE model call that quotes shown text word for word or declines."""
 
-from citetrail import grounding, telemetry
+from citetrail import grounding, scope_gate, span_judge, telemetry
 from citetrail.bundle import Concept
 from citetrail.contract import Answer
 from citetrail.llm import LLMClient
@@ -11,7 +11,13 @@ from citetrail.support import Query, chat, citation, declined, parse_reply, time
 
 
 def retrieve_first(
-    reader: Reader, llm: LLMClient, retriever: Retriever, k: int, q: Query
+    reader: Reader,
+    llm: LLMClient,
+    retriever: Retriever,
+    k: int,
+    q: Query,
+    gate: bool = False,
+    judge: bool = False,
 ) -> Answer:
     past = q.past_ok
     read: dict[str, Concept] = {}
@@ -20,6 +26,14 @@ def retrieve_first(
     telemetry.record({"citetrail.offered": list(read)})
     if not shown:
         return declined("model_declined", trace)
+    added = 0  # ms the optional side calls cost this request
+    if gate:
+        label, ms = scope_gate.classify(llm, q.question, q.end)
+        added += ms
+        trace.append(f"scope_gate: {label} {ms} ms")
+        if scope_gate.declines(label):
+            telemetry.record({"citetrail.added_ms": added})
+            return declined("out_of_scope", trace)
     left = time_left(q.end)
     if left and left["timeout"] <= 0:
         return declined("deadline", trace)
@@ -34,7 +48,25 @@ def retrieve_first(
         raw = chat(llm, messages, q.end, temperature=0, num_predict=MAX_QUOTE_TOKENS, **left)
     if raw is None:
         return declined("deadline", trace)
-    return _check(reader, q, raw, read, trace)
+    answer = _check(reader, q, raw, read, trace)
+    if judge and answer.status == "cited":
+        answer = _judge(llm, q, answer, trace, added)
+    elif added:
+        telemetry.record({"citetrail.added_ms": added})
+    return answer
+
+
+def _judge(llm: LLMClient, q: Query, answer: Answer, trace: list[str], added: int) -> Answer:
+    """Drop an answer when the blind judge names a question part the quote cannot answer."""
+    title = "; ".join(c.heading_path for c in answer.citations)
+    label, ms = span_judge.judge(llm, q.question, title, answer.answer, q.end)
+    trace.append(f"span_judge: {label} {ms} ms")
+    telemetry.record({"citetrail.added_ms": added + ms})
+    if label == "rejected":
+        return declined("unanswered", trace)
+    if label == "late" and time_left(q.end).get("timeout", 1) <= 0:
+        return declined("deadline", trace)
+    return answer
 
 
 def _shown(

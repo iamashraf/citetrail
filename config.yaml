@@ -8,6 +8,11 @@ max_steps: 8
 # retrieve_first (default): search, then one model call. agent: the model walks the files, slower.
 mode: retrieve_first
 retrieve_k: 4
+# Optional side calls, off until the measurement window proves them.
+# scope_gate: one short call declines own-records, action and other-organisation questions.
+# span_judge: one short call after an answer drops it when it leaves part of the question open.
+scope_gate: false
+span_judge: false
 # retrieve_first searches by meaning with this Ollama model, and by words (BM25) if it is down.
 embed_model: nomic-embed-text
 # "last year" is relative to this date (YYYY-MM-DD). The documents are the 2026 edition.

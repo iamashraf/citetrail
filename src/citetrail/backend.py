@@ -43,6 +43,8 @@ class OKFBackend:
         k: int = 4,
         embedder: Embedder | None = None,
         embeddings_cache: Path | None = None,
+        scope_gate: bool = False,
+        span_judge: bool = False,
     ):
         if mode not in MODES:
             raise ValueError(f"unknown mode: {mode}")
@@ -55,6 +57,8 @@ class OKFBackend:
         self.today = today
         self.mode = mode
         self.k = k
+        self.scope_gate = scope_gate
+        self.span_judge = span_judge
         self.embedder = embedder if mode == "retrieve_first" else None
 
     def warm(self) -> None:
@@ -135,7 +139,9 @@ class OKFBackend:
     def _run(self, query: Query) -> Answer:
         reader = Reader(self.bundle)
         if self.mode == "retrieve_first":
-            return retrieve_first(reader, self.llm, self.retriever, self.k, query)
+            return retrieve_first(
+                reader, self.llm, self.retriever, self.k, query, self.scope_gate, self.span_judge
+            )
         return Agent(reader, self.llm, self.max_steps, query).run()
 
 
@@ -166,6 +172,8 @@ def load_backend(path: Path = Path("config.yaml")) -> OKFBackend:
         cfg.get("retrieve_k", 4),
         embedder,
         root.with_name(f"{root.name}.embeddings.json"),
+        bool(cfg.get("scope_gate", False)),
+        bool(cfg.get("span_judge", False)),
     )
     backend.retriever.ready.wait(WARM_WAIT)  # a cold start builds the index once, then it is a file
     return backend
