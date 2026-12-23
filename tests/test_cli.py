@@ -52,6 +52,30 @@ def test_serve_refuses_to_start_without_a_token(monkeypatch, pki):
         assert result.exit_code == 2 and "CITETRAIL_TOKEN" in result.output
 
 
+def test_unit_serve_limits_come_from_the_config_and_the_flag_wins():
+    from citetrail.cli import serve_limits
+
+    assert serve_limits({}, None) == (
+        1,
+        {"queue_max": 32, "min_service_s": 1.0, "cache_ttl_s": 300.0},
+    )
+    cfg = {"model_slots": 2, "queue_max": 5, "min_service_s": 0.5, "answer_ttl_s": 0}
+    assert serve_limits(cfg, None) == (2, {"queue_max": 5, "min_service_s": 0.5, "cache_ttl_s": 0})
+    assert serve_limits(cfg, 4)[0] == 4
+
+
+@pytest.mark.parametrize(
+    "cfg",
+    [{"model_slots": 0}, {"model_slots": "2"}, {"model_slots": True}, {"queue_max": -1},
+     {"queue_max": 1.5}, {"min_service_s": 0}, {"answer_ttl_s": -1}, {"answer_ttl_s": "5"}],
+)  # fmt: skip
+def test_edge_serve_limits_refuse_a_wrong_value(cfg):
+    from citetrail.cli import serve_limits
+
+    with pytest.raises(ValueError):
+        serve_limits(cfg, None)
+
+
 def test_serve_refuses_plain_http_by_default_and_names_the_missing_flags(monkeypatch, pki):
     monkeypatch.setattr(cli, "load_backend", lambda path: 1 / 0)  # never reached
     env = {"CITETRAIL_TOKEN": "tok"}

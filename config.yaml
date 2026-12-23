@@ -10,5 +10,12 @@ mode: retrieve_first
 retrieve_k: 4
 # retrieve_first searches by meaning with this Ollama model, and by words (BM25) if it is down.
 embed_model: nomic-embed-text
+# The model queue (serve): model_slots calls run at once, queue_max more wait. A call that cannot
+# finish inside its deadline gets 503 overloaded at once. answer_ttl_s keeps found answers and final
+# "not in the documents" answers (0 turns it off). Defaults are shown; one slot is what Ollama serves.
+# model_slots: 1
+# queue_max: 32
+# min_service_s: 1.0
+# answer_ttl_s: 300
 # "last year" is relative to this date (YYYY-MM-DD). The documents are the 2026 edition.
 today: 2026-12-03
