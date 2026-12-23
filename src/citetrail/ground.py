@@ -20,6 +20,8 @@ REASONS = {
     "currency": "below_gate",
     "quote": "below_gate",
     "model_declined": "not_in_corpus",
+    "out_of_scope": "refused",  # scope_gate: the question is not about the files' general terms
+    "unanswered": "not_in_corpus",  # span_judge: the quote leaves part of the question open
     "step_limit": "step_limit",
     "deadline": "deadline",
     "input_too_long": "input_too_long",

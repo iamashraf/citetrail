@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).parents[1]
-PROMPTS = {"checker.txt", "eval_judge.txt", "match.txt"}
+PROMPTS = {"checker.txt", "eval_judge.txt", "match.txt", "scope_gate.txt", "span_judge.txt"}
 
 pytestmark = pytest.mark.skipif(not shutil.which("uv"), reason="needs uv")
 

@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from citetrail import grounding, telemetry
+from citetrail import grounding, scope_gate, span_judge, telemetry
 from citetrail.bundle import Concept
 from citetrail.contract import Answer
 from citetrail.llm import LLMClient
@@ -21,9 +21,19 @@ class Pending:
     messages: list[dict[str, str]]
     read: dict[str, Concept]
     trace: list[str]
+    gate: bool = False  # config scope_gate: one short call on the question first
+    judge: bool = False  # config span_judge: one short call on an accepted answer
 
     def run(self, llm: LLMClient, end: float | None) -> Answer:
         """end is the latest deadline of the callers waiting (time.monotonic())."""
+        added = 0  # ms the optional side calls cost this request
+        if self.gate:
+            label, ms = scope_gate.classify(llm, self.q.question, end)
+            added += ms
+            self.trace.append(f"scope_gate: {label} {ms} ms")
+            if scope_gate.declines(label):
+                telemetry.record({"citetrail.added_ms": added})
+                return declined("out_of_scope", self.trace)
         left = time_left(end)
         if left and left["timeout"] <= 0:  # the queue ate the time: the model is never asked
             return declined("deadline", self.trace)
@@ -31,17 +41,44 @@ class Pending:
             raw = chat(llm, self.messages, end, temperature=0, num_predict=MAX_QUOTE_TOKENS, **left)
         if raw is None:
             return declined("deadline", self.trace)
-        return _check(self.reader, self.q, raw, self.read, self.trace)
+        answer = _check(self.reader, self.q, raw, self.read, self.trace)
+        if self.judge and answer.status == "cited":
+            answer, ms = self._judged(llm, answer, end)
+            added += ms
+        if added:
+            telemetry.record({"citetrail.added_ms": added})
+        return answer
+
+    def _judged(self, llm: LLMClient, answer: Answer, end: float | None) -> tuple[Answer, int]:
+        """Drop the answer when the blind judge names a question part the quote cannot answer.
+        A judge that is late, skipped or unusable keeps it."""
+        title = "; ".join(c.heading_path for c in answer.citations)
+        label, ms = span_judge.judge(llm, self.q.question, title, answer.answer, end)
+        self.trace.append(f"span_judge: {label} {ms} ms")
+        return (declined("unanswered", self.trace) if label == "rejected" else answer), ms
 
 
 def retrieve_first(
-    reader: Reader, llm: LLMClient, retriever: Retriever, k: int, q: Query
+    reader: Reader,
+    llm: LLMClient,
+    retriever: Retriever,
+    k: int,
+    q: Query,
+    gate: bool = False,
+    judge: bool = False,
 ) -> Answer:
-    got = prepare(reader, retriever, k, q)
+    got = prepare(reader, retriever, k, q, gate, judge)
     return got if isinstance(got, Answer) else got.run(llm, q.end)
 
 
-def prepare(reader: Reader, retriever: Retriever, k: int, q: Query) -> Answer | Pending:
+def prepare(
+    reader: Reader,
+    retriever: Retriever,
+    k: int,
+    q: Query,
+    gate: bool = False,
+    judge: bool = False,
+) -> Answer | Pending:
     """Everything before the model call: search (and the query embedding) and the file reads.
     An Answer when the question is settled without the model."""
     past = q.past_ok
@@ -61,7 +98,7 @@ def prepare(reader: Reader, retriever: Retriever, k: int, q: Query) -> Answer | 
             "content": f"Today is {q.today}.\nQuestion: {q.question}\n\n" + "\n\n".join(shown),
         },
     ]
-    return Pending(reader, q, messages, read, trace)
+    return Pending(reader, q, messages, read, trace, gate, judge)
 
 
 def _shown(
