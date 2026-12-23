@@ -6,7 +6,7 @@ import time
 import pytest
 
 from citetrail import cancel
-from citetrail.admission import Admission, Busy, Overloaded
+from citetrail.admission import Admission, Busy, Overloaded, Ticket
 
 FAR = 10**9  # a deadline nobody reaches
 
@@ -239,6 +239,67 @@ def test_unit_the_ewma_learns_from_completed_runs(adm):
     for _ in range(8):
         assert a.submit(lambda: time.sleep(0.01), FAR).done.wait(5)
     assert a.predicted_service_s() < 2.0
+
+
+def test_unit_a_job_that_dies_with_a_base_exception_still_frees_its_slot(adm):
+    class Boom(BaseException):
+        pass
+
+    def die():
+        raise Boom
+
+    a = adm(slots=1)
+    t = a.submit(die, FAR)
+    assert t.done.wait(5) and t.state == "failed" and isinstance(t.error, Boom)
+    assert a.submit(lambda: 4, FAR).done.wait(5)  # the one slot came back
+    assert a.load()["queue_depth"] == 0
+
+
+def test_unit_a_run_that_never_reached_the_model_is_not_a_sample(adm):
+    a = adm(slots=1, service_s=2.0)
+
+    def never():
+        cancel.current().reached = False
+
+    assert a.submit(never, FAR).done.wait(5)
+    assert a.load()["p50_ms"] is None and a.predicted_service_s() == 2.0
+
+
+def test_unit_a_run_cut_short_by_its_deadline_counts_as_at_least_the_average(adm):
+    a = adm(slots=1, service_s=2.0)
+
+    def cut():
+        cancel.current().lower_bound = True  # 0.01 s here, but the true time is longer
+
+    assert a.submit(cut, FAR).done.wait(5)
+    assert a.load()["p50_ms"] == 2000 and a.predicted_service_s() == 2.0
+
+
+def test_unit_the_job_sees_the_latest_deadline_of_its_waiters(adm):
+    a, seen = adm(slots=1), []
+    t = a.submit(lambda: seen.append(cancel.current().deadline_at), 5.0)
+    assert t.done.wait(5) and seen == [5.0]
+
+
+def test_unit_a_job_in_the_queue_that_a_free_worker_is_about_to_take_is_no_wait(adm):
+    a = adm(slots=1, service_s=2.0)
+    with a._cond:  # force the window: one queued job, nothing running, the worker not yet awake
+        a._queue.clear()
+        a._queue.append(Ticket.settled("queued"))
+        assert a._wait_s() == 0.0  # a free slot is about to take it, so nobody waits
+        a._queue.append(Ticket.settled("queued"))
+        assert a._wait_s() == 2.0  # the second one does wait for the first
+        a._queue.clear()
+
+
+def test_unit_submit_after_close_is_closed_not_a_shed(adm):
+    from citetrail.admission import Closed
+
+    a = adm(slots=1)
+    a.close()
+    with pytest.raises(Closed):
+        a.submit(lambda: 1, FAR)
+    assert a.load()["shed_total"] == 0
 
 
 def test_unit_close_aborts_a_running_job(adm):

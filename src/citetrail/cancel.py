@@ -19,6 +19,9 @@ class Scope:
     def __init__(self) -> None:
         self.aborted = False
         self.learn = True  # False: this run says nothing about normal service time
+        self.reached = True  # False until the run calls the model: one that never does is no sample
+        self.lower_bound = False  # the run was cut short by its deadline: the sample is a minimum
+        self.deadline_at: float | None = None  # the latest deadline of the callers waiting on it
         self._callbacks: list[Callable[[], object]] = []
         self._lock = threading.Lock()
 

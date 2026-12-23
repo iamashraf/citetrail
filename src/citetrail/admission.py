@@ -34,6 +34,10 @@ class Busy(Exception):
         self.retry_after_s = retry_after_s
 
 
+class Closed(Exception):
+    """The server is stopping. Not load: nothing is counted as a shed."""
+
+
 class Ticket:
     """One queued job. state: queued, running, done, failed, cancelled or expired."""
 
@@ -46,6 +50,14 @@ class Ticket:
         self.done = threading.Event()
         self.scope = cancel.Scope()
         self.owner: Admission | None = None
+
+    @classmethod
+    def settled(cls, state: str, result: Any = None) -> Ticket:
+        """A ticket that is already over: work done without a slot, or a flight that was refused."""
+        ticket = cls(lambda: None, 0.0, waited=False)
+        ticket.state, ticket.result = state, result
+        ticket.done.set()
+        return ticket
 
     def cancel(self) -> None:
         if self.owner:
@@ -87,15 +99,16 @@ class Admission:
     def predicted_service_s(self) -> float:
         return self._ewma
 
-    def _wait_s(self) -> float:
-        """Seconds a job submitted now waits for a slot: 0 when one is free, else the jobs ahead
-        (and the one running) times the moving average, shared across the slots."""
-        occupied = self._busy + len(self._queue)
-        return (
-            max(0, occupied - self.slots + 1) / self.slots * self._ewma
-            if occupied >= self.slots
-            else 0.0
-        )
+    def _wait_s(self, position: int | None = None) -> float:
+        """Seconds a job waits for a slot when position jobs are queued before it (default: all
+        of them): 0 when a slot is free, else the jobs ahead (and those running) times the moving
+        average, shared across the slots. A queued job that a free worker is about to take does
+        not count: an idle server never makes a caller wait."""
+        queued = len(self._queue) if position is None else position
+        ahead = self._busy + max(0, queued - (self.slots - self._busy))
+        if ahead < self.slots:
+            return 0.0
+        return (ahead - self.slots + 1) / self.slots * self._ewma
 
     def retry_after_s(self) -> int:
         with self._cond:
@@ -144,10 +157,10 @@ class Admission:
             self._shed += 1
 
     def submit(self, fn: Callable[[], Any], deadline_at: float) -> Ticket:
-        """Queue fn, or raise Overloaded. deadline_at is on this admission's clock."""
+        """Queue fn, or raise Overloaded, Busy or Closed. deadline_at is on this clock."""
         with self._cond:
             if self._closed:
-                raise self._shed_locked(self._wait_s())
+                raise Closed
             wait = self._wait_s()
             if wait > 0 and len(self._queue) >= self.queue_max:
                 raise Busy(self._retry(wait))
@@ -168,8 +181,7 @@ class Admission:
         with self._cond:
             left = deadline_at - self.clock()
             if ticket.state == "queued":
-                occupied = self._busy + self._queue.index(ticket)
-                wait = max(0, occupied - self.slots + 1) / self.slots * self._ewma
+                wait = self._wait_s(self._queue.index(ticket))
                 return wait > 0 and wait + self.min_service_s > left
             if ticket.state == "running" and not leader:
                 return max(0.0, self._ewma - (self.clock() - ticket.started_at)) > left
@@ -216,6 +228,7 @@ class Admission:
                         continue
                     ticket.state = "running"
                     ticket.started_at = self.clock()
+                    ticket.scope.deadline_at = ticket.deadline_at  # the latest of its waiters
                     self._busy += 1
                     self._running.add(ticket)
                     return ticket
@@ -229,15 +242,18 @@ class Admission:
                 ticket.result = ticket.fn()
             except cancel.Cancelled:
                 state = "cancelled"
-            except Exception as err:  # the caller reads it from the ticket
+            except BaseException as err:  # the caller reads it; the slot must come back whatever
                 ticket.error, state = err, "failed"
             finally:
                 cancel.deactivate(token)
             with self._cond:
                 self._busy -= 1
                 self._running.discard(ticket)
-                if state == "done" and ticket.scope.learn and not ticket.scope.aborted:
+                scope = ticket.scope
+                if state == "done" and scope.reached and scope.learn and not scope.aborted:
                     took = self.clock() - start
+                    if scope.lower_bound:  # cut short by its deadline: at least this slow
+                        took = max(took, self._ewma)
                     self._samples.append(took)
                     self._ewma = ALPHA * took + (1 - ALPHA) * self._ewma
                 if ticket.scope.aborted:

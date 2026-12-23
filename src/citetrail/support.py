@@ -10,6 +10,7 @@ from typing import Any
 
 import httpx
 
+from citetrail import cancel
 from citetrail.bundle import Concept, concept_labels
 from citetrail.contract import REFUSAL, Answer, Citation, KnowledgeUnavailable
 from citetrail.llm import LLMClient
@@ -60,6 +61,8 @@ def chat(
     llm: LLMClient, messages: list[dict[str, str]], end: float | None, **opts: Any
 ) -> str | None:
     """The model's reply, or None when the host's deadline passed during the call."""
+    if scope := cancel.current():
+        scope.reached = True
     try:
         raw = llm.chat(messages, json_mode=True, **opts)
     except httpx.TimeoutException as err:
