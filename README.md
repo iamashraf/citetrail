@@ -1,82 +1,148 @@
 # citetrail
 
-Grounded-only answers about a fictional bank from an Open Knowledge Format (OKF v0.3) bundle.
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+![Python](https://img.shields.io/badge/python-3.14%2B-blue)
+![Contract](https://img.shields.io/badge/contract-0.4-informational)
+Tests: 1419 passed, 23 skipped, no GPU needed.
 
+citetrail answers a question using only a set of approved documents. It returns the document text as evidence, and it only does so when the model's quote is found word for word in that document. When the documents do not say, it returns `none` and does not guess.
+
+It is one of three interchangeable knowledge providers (citetrail, citesearch, citemind). Any LLM app that speaks the same HTTP contract can plug in any of them.
+
+## Why it exists
+
+An LLM alone invents facts: ask it a bank's late payment fee and it may give a confident number that does not exist. With citetrail the app gets evidence it can check, or an explicit `none`. citetrail never writes prose for the user.
+
+## How it works
+
+```mermaid
+flowchart LR
+    host["Host app"] -->|"mutual TLS + bearer token"| srv["citetrail /v1/ground"]
+    srv --> rails["Input rails"]
+    rails -->|"attack or too long"| none["status: none + reason"]
+    rails --> gate["Label gate: hide documents the labels do not cover"]
+    gate --> search["Retrieval: embeddings, BM25 fallback"]
+    search --> model["Model picks a quote"]
+    model --> check["Quote check: word for word, figures match"]
+    check -->|"fail or model declines"| none
+    check -->|"pass"| found["status: found + document text"]
 ```
+
+## Try it in 2 minutes
+
+Needs [uv](https://docs.astral.sh/uv/) and Python 3.14.
+
+```bash
 uv sync
-uv run citetrail build            # corpus/synapse-docs -> bundle/
-uv run citetrail ask "..."        # needs Ollama; add --verified for existing-customer documents
-uv run citetrail serve            # provider API, see below
-uv run citetrail eval             # tune questions -> reports/eval.json
-uv run pytest && uv run ruff check
+uv run citetrail build    # corpus/synapse-docs -> bundle/ (33 documents)
 ```
 
-## Provider API
+**With Ollama** (pull `gpt-oss:20b` and `nomic-embed-text` once):
 
-`citetrail serve` exposes the bundle as a grounding provider: a host sends a question and the
-labels it may read, and gets back verbatim evidence (no prose). Documents are visible only when
-all their labels are in the request. Superseded editions stay hidden unless the host sets
-`as_of` or `include_superseded`.
-
-```
-export CITETRAIL_TOKEN=$(openssl rand -hex 16)
-uv run citetrail serve --port 8765 --tls-cert server.crt --tls-key server.key --tls-client-ca ca.crt \
-  --tls-client-san spiffe://example.org/ns/synapse/sa/host
-curl -s --cacert ca.crt --cert client.crt --key client.key -H "Authorization: Bearer $CITETRAIL_TOKEN" \
-  -H "Content-Type: application/json" -d @examples/ground_request.json https://127.0.0.1:8765/v1/ground
+```bash
+uv run citetrail ask "What is the late payment fee on a credit card?"   # answers, lists sources
+uv run citetrail ask "What is the weather in Paris?"                    # declines, "sources: none"
 ```
 
-The server needs mutual TLS (TLS 1.2 or newer) and the bearer token together. A client without a certificate from `--tls-client-ca` fails the handshake, on `/healthz` and `/readyz` too. `serve` exits 2 unless all three `--tls-*` flags and the token are set. `--tls-client-san URI` (repeatable) also requires the client cert to carry a URI SAN equal to one of the values. The match is exact: no case folding, wildcard or prefix. A cert with another URI, no URI SAN or the URI only in the CN is closed without a response, and the log holds only `connection failed: IdentityRefused`. Without `--tls-client-san` any cert from the client CA is accepted and the server prints a startup warning. `--insecure-localhost` serves plain HTTP on a loopback host for development and prints a warning. `hostkit.client.GroundClient` takes `ssl_context=` or `cert_files=(cert, key, ca)`.
+**Without a model.** A scripted fake answers three canned questions (`tests/synapse_ground/scripted.py`). Anything else declines.
 
-Also `GET /v1/capabilities`, `/healthz`, `/readyz`. A model failure is a fixed 503, never `none`.
-
-Contract v0.3: `tests/contract-v0.3.openapi.yaml` (v0.2 read paths are unchanged), conformance cases in `tests/conformance/CASES.md`.
-
-| Rule | Provider behaviour |
-|---|---|
-| Request | Unknown fields are ignored. A narrowing field the provider does not support is 422 `unsupported_field`. |
-| `max_items`, `deadline_ms` | Clamped to `limits`, never rejected. |
-| Reply | `status` is `found` or `none`. `reason` is open. `deadline` and `step_limit` are transient. |
-| Ids | `<provider>:<path>@<date>[#s<n>]`, unique per reply. |
-| Errors | `{error, field?, retry_after_ms?}`. Retry-After on 429 and 503. |
-| Version | `/v1`. `capabilities.contract` is `"0.4"`. `index_version` and `supports` are required. |
-
-## Retained editions (contract v0.4)
-
-A PUT with `supersedes` and `keep_superseded: true` keeps the old editions as superseded instead of erasing them. A default request never returns one. `include_superseded` or `as_of` opens it, gated by its own labels. `capabilities.supports.supersedes_mode` is `"retain"`. DELETE is still the only erasure. Rules E1 to E21 of the v0.4 amendment apply; `tests/conformance/CASES.md` lists the cases.
-
-## Ingest (contract v0.3, optional)
-
-Set `CITETRAIL_WRITE_TOKEN` (it must differ from `CITETRAIL_TOKEN`) and the server also takes `PUT`, `DELETE` and `GET` on `/v1/documents/{id}` and `GET /v1/documents`. Documents live in `--source` (default `data/source`, not in git) and the bundle is rebuilt from them at start and after each write. Over mutual TLS `--tls-ingest-san` (repeatable) is required: it names who may write, and an identity may not also be in `--tls-client-san`. `--ingest-label` (repeatable) limits the labels a document may carry. Without the write token the routes are 404 and `supports.ingest` is absent. Contract: `tests/contract-v0.3.openapi.yaml`, rules I1 to I8 in `tests/conformance/CASES.md`.
-
-```
-export CITETRAIL_WRITE_TOKEN=$(openssl rand -hex 16)
-uv run citetrail serve --source data/source --tls-ingest-san spiffe://example.org/ns/synapse/sa/ingest ...
+```bash
+uv run python scripts/serve_scripted.py --insecure-localhost --port 8765
+curl -s -H 'Content-Type: application/json' http://127.0.0.1:8765/v1/ground \
+  -d '{"query":"What is the debit card foreign transaction fee?","labels":["public"],"deadline_ms":5000}'
 ```
 
-A query over `max_query_chars` (500) is a 422 `{"error":"invalid","field":"query"}`, not a `none`. That is the contract behaviour. The `none` reason `input_too_long` is used only by the navigator path (`backend.answer` called directly), never by `/v1/ground`.
+## Plug it into your app
 
-## Modes
+Send `POST /v1/ground` with a question and the caller's labels. Reply from the command above (text and hashes shortened):
 
-`mode` in `config.yaml` picks how the backend finds evidence. It is a config setting, not a request field, so the contract does not change.
+```json
+{"status": "found",
+ "evidence": [{"id": "citetrail:fees/fees-cards@2026-01-01",
+   "text": "# Card fees These charges apply from 1 January 2026 ... | Non-sterling transaction fee on purchases | 2.75% of the amount | None | ...",
+   "sha256": "8944c5b7...", "document_id": "fees-cards", "title": "Card fees",
+   "labels": ["public"], "effective_date": "2026-01-01", "superseded_by": null, "valid_until": null}],
+ "index_version": "f5192597...", "provider": {"name": "citetrail", "version": "0.1.0"}}
+```
 
-- `retrieve_first` (default in the shipped `config.yaml`; a config without `mode` runs `agent`): search the files the caller may see, then one model call that quotes a shown file word for word or declines. `retrieve_k` (default 4) sets how many files go to the model.
-- `agent`: the model opens the index and concept files over several calls. Use it when search misses the evidence on your corpus (check with `citetrail eval`) and a slower answer is fine. On the 236 tune questions it took 5.6 s at p50 against 2.0 to 2.3 s.
+A miss is `{"status": "none", "evidence": [], "reason": "not_in_corpus", ...}`. Other reasons: `below_gate`, `refused`, `input_too_long`, `deadline`, `step_limit`.
 
-### Search
+**Labels control who sees what.** A document is visible only if the request holds all of its labels. A document with no label is visible to nobody.
 
-Search ranks sections by meaning with an Ollama embedding model (`embed_model`, default `nomic-embed-text`; run `ollama pull nomic-embed-text` once). If the model is down, slow or still building its index, search falls back to BM25 word matching for that question. After a failure the backend waits 30 s before it asks the embedding model again.
+- Contract: [`tests/contract-v0.3.openapi.yaml`](tests/contract-v0.3.openapi.yaml) plus the v0.4 amendment. `GET /v1/capabilities` reports `contract: "0.4"`. Host client: `hostkit/client.py`.
+- Conformance cases: [`tests/conformance/CASES.md`](tests/conformance/CASES.md). Cross-provider conformance checks live in the sibling repo [iamashraf/citelab](https://github.com/iamashraf/citelab).
+- Run the provider (TLS flags, ingest, `curl` over mutual TLS): [docs/operations.md](docs/operations.md).
 
-The vectors live in `bundle.embeddings.json` beside the bundle, keyed by a hash of the text they came from (it also records `index_version`). A restart reads the file. An ingest write embeds only the sections that changed. The file holds vectors and hashes, not document text, but vectors can be partly inverted: protect it like the bundle (it is written mode 0600). Delete it to force a rebuild. Leave `embed_model` out of the config to use BM25 only.
+## Keeping documents current
 
-### Model warm-up
+Set `CITETRAIL_WRITE_TOKEN` to enable writes. The bundle rebuilds after each write.
 
-`citetrail serve` opens its port at once, then loads the chat model and the embedding model in parallel in the background, so the first request does not wait for a cold load. The warm-up runs once, at start, with no retry. If Ollama is down, serve still starts and logs one line per model.
+- **Upload:** `PUT /v1/documents/{id}` adds a document or a new revision. `supersedes` names the old edition.
+- **Withdraw:** `DELETE /v1/documents/{id}` erases it. DELETE is the only erasure.
+- **Keep old editions (v0.4):** `PUT` with `supersedes` and `keep_superseded: true` keeps the old edition. A default request never returns it. `include_superseded: true` or `as_of: "YYYY-MM-DD"` on `/v1/ground` opens it, gated by its own labels. `as_of: null` is a 422.
 
-| Key | Default | Meaning |
+## What it guards against
+
+| Threat | Defence | Verified in |
 |---|---|---|
-| `keep_alive` | `"30m"` | How long Ollama keeps a model loaded after a call. A duration with units as a string (`"30m"`, `"1h30m"`), or a number of seconds without quotes (`-1` forever, `0` unload now). Anything else, such as `"300"` or `"1d"`, stops start-up with a config error. Empty or missing uses the default. |
+| Prompt injection in the query | Input rails refuse known patterns. The label gate and quote check hold even if the rails miss | `src/citetrail/rails.py`, `tests/test_rails.py`, `tests/test_redteam.py` |
+| Injection inside a document | Document text is data. It comes back as plain evidence | `tests/test_safety.py` |
+| Label escalation | Documents are filtered by the request's labels before the model sees them | `tests/test_ground.py`, `tests/test_safety.py` |
+| Unsupported answers | Cited file must have been read. Every figure must appear in the cited text | `src/citetrail/grounding.py`, `tests/test_answer.py` |
+| Forged quotes | The quote must appear word for word in a cited file, else a decline | `tests/test_retrieve_first.py` |
+| Wrong client | Mutual TLS, bearer token, optional exact URI SAN match | `tests/test_mtls.py` |
+| Secrets and text in logs | No query, token or document text is logged | `tests/test_safety.py`, `tests/test_mtls.py`, `tests/test_telemetry.py` |
 
-### Grounding
+Known limits, pinned by tests: a figure from the right file but the wrong table row passes. The rails miss non-English or reworded injections (`evals/README.md`).
 
-Every check stays in both modes: the quote must be word for word from a cited file the caller may see, figures must match, and any failure is a decline.
+## Measured results
+
+Corpus: 33 fictional bank documents (`corpus/synapse-docs`). Questions: 236 tune questions, 116 answerable and 120 unanswerable (`data/eval/answers_tune.jsonl`). One local `gpt-oss:20b` through Ollama on one Mac, default `retrieve_first` mode, commit 49fa40d.
+
+| Measure | Result |
+|---|---|
+| Answerable (116): correct / wrong answer / declined | 106 / 5 / 5 |
+| Unanswerable (120): declined / answered anyway | 107 / 13 (target: 6 or fewer answered) |
+| Latency p50 / p95 (eval, warm) | 2.04 s / 3.4 s |
+| Latency p50 / p95, live via the Synapse host, warm | about 2.7 s / about 4.1 s |
+| `agent` mode, older run (8817c29), p50 / p95 | 5.6 s / 11.8 s |
+
+**Not met yet:** the unanswerable-answered target. The 13 are real quotes that answer a different question, such as another bank's limit.
+
+## Settings and modes
+
+| Key | Shipped value | Meaning |
+|---|---|---|
+| `mode` | `retrieve_first` | `agent`: the model opens files over several calls. Slower. Use it if search misses on your corpus |
+| `model` | `gpt-oss:20b` | Chat model in Ollama |
+| `embed_model` | `nomic-embed-text` | Search by meaning. Leave out for BM25 only |
+| `keep_alive` | `"30m"` (code default) | How long Ollama keeps a model loaded |
+| `retrieve_k` | `4` | Files shown to the model |
+| `num_ctx` | `16384` | Model context size |
+| `--max-concurrency` | `2` | `serve` flag: requests in the model at once |
+
+## Engineering notes
+
+- **Mutual TLS only.** Plain HTTP is for loopback development. Cost: certificate setup for every host.
+- **Evidence is document text, not model prose.** The model only picks the quote. Cost: longer replies.
+- **One contract, three providers, one conformance suite.** A host can swap providers. Cost: the contract limits what one provider can add.
+- **Independent review before every merge.** The author never reviews their own change, and tests must pass. Cost: slower merges.
+- **Retrieve-first by default.** 1.0 model calls per question against 4.5 for `agent` (236 questions, 8817c29). Cost: a search miss cannot be recovered.
+- **Warm-up at start.** `serve` opens its port, then loads both models in the background. Cost: a cold first call can still be slow.
+- **No document or query text in logs.** Cost: debugging relies on ids and counts.
+
+## For contributors
+
+```bash
+uv run pytest -q --ignore=tests/adapters
+uv run ruff check
+make evals                                 # offline safety suite, no model
+```
+
+Open an issue first for a contract change, then send a pull request with tests. Report security problems privately: [SECURITY.md](SECURITY.md). License: [Apache-2.0](LICENSE).
+
+**Roadmap (open items):**
+- Host rollout of contract v0.4.
+- Admission queue and async scale work: in review, not merged.
+- Load test on a real model: not run yet.
+- Unanswerable gap: 13 of 120 answered, target 6 or fewer.
