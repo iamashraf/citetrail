@@ -1,0 +1,122 @@
+"""Retained editions (contract v0.4 rev 5): the checks a PUT makes against the manifest.
+
+Pure functions over the manifest dict, no files. A held retain record is a live entry whose stored
+revision was a retain PUT (keep_superseded true). Its tombstone keeps supersedes and
+effective_date, so the history it named survives its withdrawal (E17).
+"""
+
+from citetrail import bundle as okf
+from citetrail.ingest_record import Rejected, invalid
+
+
+def live(entry: dict | None) -> bool:
+    return entry is not None and entry["state"] != "withdrawn"
+
+
+def held(entry: dict | None) -> bool:
+    return live(entry) and bool(entry and entry.get("keep_superseded"))  # type: ignore[union-attr]
+
+
+def _retain_names(entry: dict) -> list[str]:
+    """What a retain record names: a live held record, or a withdrawn one that kept its list."""
+    return entry.get("supersedes", []) if held(entry) or entry["state"] == "withdrawn" else []
+
+
+def naming(manifest: dict, doc_id: str) -> list[str]:
+    """Ids of the retain records (live or withdrawn) whose supersedes holds doc_id."""
+    return sorted(i for i, e in manifest.items() if doc_id in _retain_names(e))
+
+
+def immediate(manifest: dict, doc_id: str) -> str | None:
+    """The naming record that names no other naming record of doc_id (E17, rev 5 R2)."""
+    names = naming(manifest, doc_id)
+    return next((b for b in names if not set(manifest[b]["supersedes"]) & set(names)), None)
+
+
+def later_revision(current: dict | None, record: dict) -> None:
+    """E7: a later revision of a held retain record keeps its flag, its targets and its date."""
+    if not held(current) or current is None:
+        return
+    if not record["keep_superseded"]:
+        raise invalid("keep_superseded")
+    if not set(current["supersedes"]) <= set(record["supersedes"]):
+        raise invalid("supersedes")
+    if record["effective_date"] != current["effective_date"]:
+        raise invalid("effective_date")
+
+
+def retain_targets(manifest: dict, doc_id: str, record: dict) -> tuple[list[str], int]:
+    """E4: the current targets to retain, and how many were withdrawn. Raises 422 or 409."""
+    ids = record["supersedes"]
+    own = set((manifest.get(doc_id) or {}).get("supersedes", ()))
+    keep, withdrawn = [], 0
+    for target in ids:
+        entry = manifest.get(target)
+        if entry is None:
+            named = any(target in (manifest.get(o) or {}).get("supersedes", ()) for o in ids)
+            if target in own or named:  # unrouted earlier: nothing kept, nothing to change
+                continue
+            raise invalid("supersedes")
+        if entry["state"] == "withdrawn":
+            withdrawn += 1
+        elif (by := entry.get("superseded_by")) is None:
+            keep.append(target)
+        elif by != doc_id and by not in ids:
+            raise Rejected(409, "superseded", "supersedes")
+    return keep, withdrawn
+
+
+def tombstone_targets(manifest: dict, record: dict) -> None:
+    """E5: the old path never erases a retained edition, or an id a retain record still names."""
+    for target in record["supersedes"]:
+        entry = manifest.get(target)
+        if (entry is None and naming(manifest, target)) or (
+            live(entry) and entry and entry.get("superseded_by")
+        ):
+            raise Rejected(409, "superseded", "supersedes")
+
+
+def labels_ok(manifest: dict, doc_id: str, record: dict, keep: list[str]) -> None:
+    """E18: the successor's labels are a subset of each live edition it replaces directly."""
+    mine = set(record["labels"])
+    direct = {i for i, e in manifest.items() if live(e) and e.get("superseded_by") == doc_id}
+    for target in {*keep, *direct}:
+        if not mine <= set(manifest[target]["labels"]):
+            raise invalid("labels")
+
+
+Link = tuple[str, str]  # (successor id, valid_until)
+
+
+def restore(manifest: dict, doc_id: str, record: dict) -> tuple[Link, dict[str, Link]] | None:
+    """E17: the link of a PUT of an id a retain record names and none holds, and the links of
+    the other held editions that record names whose own links change (rev 7: sorted by
+    effective_date, each ends where the next starts, the last where the naming record starts).
+    """
+    by = immediate(manifest, doc_id)
+    if by is None:
+        return None
+    if record["supersedes"]:  # it would make a cycle or erase a current edition
+        raise invalid("supersedes")
+    if live(manifest[by]) and not set(manifest[by]["labels"]) <= set(record["labels"]):
+        raise invalid("labels")
+    held_by_it = [
+        (manifest[t]["effective_date"], t)
+        for t in manifest[by]["supersedes"]
+        if t != doc_id and live(manifest.get(t)) and manifest[t].get("superseded_by")
+    ]
+    group = sorted([(record["effective_date"], doc_id), *held_by_it])
+    ends = [*group[1:], (manifest[by]["effective_date"], by)]
+    links = {t: (nxt, until) for (_, t), (until, nxt) in zip(group, ends, strict=True)}
+    mine = links.pop(doc_id)
+    return mine, {
+        t: link
+        for t, link in links.items()
+        if link != (manifest[t]["superseded_by"], manifest[t]["valid_until"])
+    }
+
+
+def ended_source(text: str, by: str, until: str) -> str:
+    """The source text of a target with its successor and end date added to the front matter."""
+    meta, body = okf.split_front_matter(text)
+    return okf._front(meta | {"superseded_by": by, "valid_until": until}) + body

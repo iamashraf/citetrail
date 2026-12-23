@@ -20,7 +20,10 @@ LABEL = re.compile(
 MAX_SUPERSEDES = 16
 MAX_TAGS, MAX_TAG_CHARS, MAX_TEXT_FIELD = 32, 64, 256
 BOM = chr(0xFEFF)
-HASHED = ("id", "text", "labels", "effective_date", "tags", "approved_by", "source", "supersedes")
+HASHED = (
+    "id", "text", "labels", "effective_date", "tags", "approved_by", "source", "supersedes",
+    "keep_superseded",
+)  # fmt: skip
 
 
 class Rejected(Exception):
@@ -37,10 +40,12 @@ def invalid(field: str) -> Rejected:
 
 def record_sha256(record: dict) -> str:
     """sha256 of the canonical JSON of the DocumentPut fields id, text, labels, effective_date,
-    tags, approved_by, source, supersedes. An absent, null, empty-string or empty-list optional is
-    left out. labels, tags and supersedes are sorted sets. Not revision, not content_sha256. Keys
+    tags, approved_by, source, supersedes, keep_superseded. An absent, null, empty-string,
+    empty-list or false optional is left out (false by identity: 0 == False, so a tuple would
+    also drop 0). labels, tags and supersedes are sorted sets. Not revision, not content_sha256.
+    Keys
     sorted, no spaces, UTF-8, no ASCII escapes: for these field types that is RFC 8785 (JCS)."""
-    fields = {k: record[k] for k in HASHED if record.get(k) not in (None, "", [])}
+    fields = {k: v for k in HASHED if (v := record.get(k)) is not False and v not in (None, "", [])}
     canonical = json.dumps(fields, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(canonical.encode()).hexdigest()
 
@@ -124,6 +129,9 @@ def parse_put(doc_id: str, body: object, allowed: frozenset[str] | None, max_byt
         if not _clean(extras[key]) or len(extras[key]) > MAX_TEXT_FIELD:
             raise invalid(key)
     supersedes = _id_list(body, "supersedes", doc_id)
+    keep = body.get("keep_superseded", False)
+    if type(keep) is not bool or (keep and not supersedes):
+        raise invalid("keep_superseded")
     try:
         check_document(doc_id, {}, text)
     except InvalidDocument as err:
@@ -136,13 +144,18 @@ def parse_put(doc_id: str, body: object, allowed: frozenset[str] | None, max_byt
     return {
         "id": doc_id, "revision": revision, "text": text, "labels": sorted(set(labels)),
         "effective_date": stamp, "tags": sorted(set(tags)), "supersedes": supersedes,
-        "content_sha256": content, **extras,
+        "keep_superseded": keep, "content_sha256": content, **extras,
     }  # fmt: skip
 
 
-def source_text(record: dict) -> str:
-    """The source file for a record: front matter the store writes, then the verbatim text."""
+def source_text(record: dict, ended: tuple[str, str] | None = None) -> str:
+    """The source file for a record: front matter the store writes, then the verbatim text.
+
+    ended is (successor id, valid_until) for an edition stored already superseded (E17).
+    """
     meta = {"labels": record["labels"], "effective_date": record["effective_date"]}
+    if ended:
+        meta |= {"superseded_by": ended[0], "valid_until": ended[1]}
     if record["tags"]:
         meta["tags"] = ", ".join(record["tags"])
     for key in ("approved_by", "source"):

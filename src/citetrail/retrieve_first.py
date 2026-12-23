@@ -1,11 +1,11 @@
 """Retrieve-first: search, then ONE model call that quotes shown text word for word or declines."""
 
 from citetrail import grounding, telemetry
-from citetrail.bundle import Concept, edition_date
+from citetrail.bundle import Concept
 from citetrail.contract import Answer
 from citetrail.llm import LLMClient
 from citetrail.prompts import MAX_QUOTE_TOKENS, RETRIEVE_SYSTEM
-from citetrail.reader import Reader, visible
+from citetrail.reader import Reader
 from citetrail.retrieve import QUERY_TIMEOUT, Retriever, excerpt
 from citetrail.support import Query, chat, citation, declined, parse_reply, time_left
 
@@ -13,7 +13,7 @@ from citetrail.support import Query, chat, citation, declined, parse_reply, time
 def retrieve_first(
     reader: Reader, llm: LLMClient, retriever: Retriever, k: int, q: Query
 ) -> Answer:
-    past = q.past or q.include_superseded
+    past = q.past_ok
     read: dict[str, Concept] = {}
     trace: list[str] = []
     shown = _shown(reader, retriever, k, q, past, read, trace)
@@ -48,11 +48,7 @@ def _shown(
 ) -> list[str]:
     """The top k search hits as the model sees them, each cut to its best excerpt."""
     pool = [
-        c
-        for c in reader.bundle.concepts.values()
-        if visible(c, q.labels)
-        and (past or c.meta.get("status") != "deprecated" or _in_force(reader, c, q))
-        and not (q.as_of and ((s := edition_date(c)) is None or s > q.as_of))
+        c for c in reader.bundle.concepts.values() if reader.servable(c, q.labels, past, q.as_of)
     ]
     shown = []
     left = time_left(q.end).get("timeout", QUERY_TIMEOUT)
@@ -64,10 +60,6 @@ def _shown(
             head = text.split("\nRelated:\n")[0]  # the Related list only costs prompt tokens
             shown.append(head.replace(body, excerpt(body, q.question), 1))
     return shown
-
-
-def _in_force(reader: Reader, c: Concept, q: Query) -> bool:
-    return q.as_of is not None and reader.in_force(c, q.as_of, q.labels)
 
 
 def _check(
@@ -89,4 +81,4 @@ def _check(
     if reason:
         return declined(reason, trace)
     trace.append("quoted from " + ", ".join(c.path for c in cited))
-    return Answer("cited", text, [citation(c) for c in cited], trace=trace)
+    return Answer("cited", text, [citation(c, reader.end(c)) for c in cited], trace=trace)

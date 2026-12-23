@@ -9,7 +9,7 @@ from citetrail.ground_request import MAX_BODY_BYTES, MAX_DEADLINE_MS, MAX_QUERY_
 from citetrail.ingest import Store
 from citetrail.llm import LLMClient
 
-CONTRACT = "0.3"  # read paths are unchanged from 0.2: a 0.2 host keeps working
+CONTRACT = "0.4"  # additive since 0.2: a 0.2 or 0.3 host keeps working
 
 
 class BundleBackend(KnowledgeBackend, Protocol):
@@ -47,12 +47,12 @@ def capabilities(backend: BundleBackend, max_concurrency: int, store: Store | No
         "p95_ms": None,  # not measured yet
     }  # fmt: skip
     if store is not None:  # absent means read-only, so a 0.2 host sees what it saw before
-        caps["supports"] |= {"ingest": True, "ingest_async": False}
+        caps["supports"] |= {"ingest": True, "ingest_async": False, "supersedes_mode": "retain"}
         caps["limits"] |= {
             "max_document_bytes": store.max_bytes,
             "max_documents": store.max_documents,
             "max_ingest_body_bytes": store.max_body,
-            "document_id_pattern": DOC_ID.pattern,
+            "document_id_pattern": f"^{DOC_ID.pattern}$",  # anchored, as the contract publishes it
             "reserved_ids": sorted(RESERVED),
         }
         if store.allowed is not None:

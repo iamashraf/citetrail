@@ -46,7 +46,7 @@ def validate(body: object) -> dict:
     if type(deadline) is not int or deadline <= 0:
         raise Invalid("deadline_ms")
     as_of = body.get("as_of")
-    if as_of is not None:
+    if "as_of" in body:  # null is invalid, never read as absent (rev 7, E-73)
         try:
             if not isinstance(as_of, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", as_of):
                 raise ValueError

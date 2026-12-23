@@ -20,6 +20,7 @@ from pathlib import Path
 import yaml
 
 from citetrail import bundle as okf
+from citetrail import ingest_retain as retain
 from citetrail.bundle import RESERVED, Bundle, InvalidDocument, check_id
 from citetrail.generations import Generations, bundle_lock, fsync_dir, write_file
 from citetrail.ingest_record import (
@@ -33,6 +34,7 @@ from citetrail.ingest_record import (
     record_sha256,
     source_text,
 )
+from citetrail.ingest_retain import held
 
 WAIT_S = 10.0  # how long a write waits for the lock before 503 busy
 PAGE = 100
@@ -46,9 +48,12 @@ def _stamp() -> str:
 def _tombstone(entry: dict | None, now: str, version: str) -> dict:
     if entry and entry["state"] == "withdrawn":
         return entry
+    kept = (  # a retain record keeps what E17 needs to restore the editions it named
+        {k: entry[k] for k in ("supersedes", "effective_date")} if held(entry) and entry else {}
+    )
     return {
         "revision": entry["revision"] if entry else 0, "state": "withdrawn",
-        "withdrawn_at": now, "updated_at": now, "withdrawn_index_version": version,
+        "withdrawn_at": now, "updated_at": now, "withdrawn_index_version": version, **kept,
     }  # fmt: skip
 
 
@@ -175,52 +180,81 @@ class Store:
             self.bundle = Bundle(self.out)
         return self.bundle
 
-    def put(self, doc_id: str, body: object, dry_run: bool = False) -> tuple[dict, str]:
+    def put(
+        self, doc_id: str, body: object, dry_run: bool = False, seen: dict | None = None
+    ) -> tuple[dict, str]:
         """Apply one edition. Returns (state, "applied" | "noop" | "valid") or raises Rejected.
 
-        supersedes tombstones the named documents in the same commit. dry_run runs every check,
-        including the build and its load check, and stores nothing.
+        supersedes tombstones the named documents in the same commit, or with keep_superseded
+        retains them as superseded editions (contract v0.4, E6 order). dry_run runs every check,
+        including the build and its load check, and stores nothing. seen gets the counts the
+        audit line of a retain PUT reports.
         """
         record = parse_put(doc_id, body, self.allowed, self.max_bytes)
         sha = record_sha256(record)
-        entry = {
-            k: record[k]
-            for k in (
-                "revision",
-                "content_sha256",
-                "labels",
-                "effective_date",
-                "tags",
-                "supersedes",
-            )
-        } | {"record_sha256": sha}
+        keys = ("revision", "content_sha256", "labels", "effective_date", "tags", "supersedes")
+        entry = {k: record[k] for k in keys} | {"record_sha256": sha}
+        if record["keep_superseded"]:
+            entry["keep_superseded"] = True
         with bundle_lock(self.out, self.wait):
             manifest = self._manifest()
             current = manifest.get(doc_id)
             if current and current["state"] == "withdrawn":
                 raise Rejected(409, "withdrawn")  # a tombstone is final
             if current:
+                same = current["revision"] == record["revision"]
+                if same and current["record_sha256"] == sha:
+                    return self._state(doc_id, current), "noop"
+                if current.get("superseded_by"):
+                    raise Rejected(409, "superseded")  # a replaced edition is immutable
                 if record["revision"] < current["revision"]:
                     raise Rejected(409, "stale_revision")
-                if record["revision"] == current["revision"]:
-                    if current["record_sha256"] == sha:
-                        return self._state(doc_id, current), "noop"
+                if same:
                     raise Rejected(409, "revision_conflict")
+            retain.later_revision(current, record)
+            keep: list[str] = []
+            restored = None if current else retain.restore(manifest, doc_id, record)
+            ended, relinks = restored if restored else (None, {})
             old = record["supersedes"]
-            if len((self._stems() - set(old)) | {doc_id}) > self.max_documents:
+            if record["keep_superseded"]:
+                keep, withdrawn = retain.retain_targets(manifest, doc_id, record)
+                retain.labels_ok(manifest, doc_id, record, keep)
+                if seen is not None:
+                    seen |= {"keep_superseded": True, "targets": len(old), "retained": len(keep),
+                             "retain_target_withdrawn": withdrawn}  # fmt: skip
+                old = []  # nothing is tombstoned; withdrawn and unrouted targets stay as they are
+            else:
+                retain.tombstone_targets(manifest, record)
+            freed = set(old)
+            if len((self._stems() - freed) | {doc_id}) > self.max_documents:
                 raise Rejected(413, "too_large", "documents")
 
             def edit(m: dict, version: str) -> None:
                 now = _stamp()
                 for each in old:
                     m[each] = _tombstone(m.get(each), now, version)
+                for each, (by, until) in relinks.items():
+                    m[each] |= {"superseded_by": by, "valid_until": until, "updated_at": now}
+                for each in keep:
+                    m[each] |= {
+                        "superseded_by": doc_id, "valid_until": record["effective_date"],
+                        "superseded_index_version": version, "updated_at": now,
+                    }  # fmt: skip
                 m[doc_id] = entry | {
                     "state": "indexed", "updated_at": now, "applied_index_version": version
-                }  # fmt: skip
+                } | ({"superseded_by": ended[0], "valid_until": ended[1],
+                      "superseded_index_version": version} if ended else {})  # fmt: skip
 
-            self._transact(
-                {doc_id: source_text(record), **dict.fromkeys(old)}, manifest, edit, dry_run
-            )
+            changes: dict[str, str | None] = {
+                doc_id: source_text(record, ended),
+                **dict.fromkeys(old),
+            }
+            for each, (by, until) in (
+                {k: (doc_id, record["effective_date"]) for k in keep} | relinks
+            ).items():
+                text = (self.source / f"{each}.md").read_bytes().decode()
+                changes[each] = retain.ended_source(text, by, until)
+            self._transact(changes, manifest, edit, dry_run)
             if dry_run:
                 return self._state(doc_id, entry), "valid"
             return self._state(doc_id, manifest[doc_id]), "applied"

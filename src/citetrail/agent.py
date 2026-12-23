@@ -18,7 +18,9 @@ class Agent:
         self.trace = ["opened index.md"]
         self.reasoning: list[str] = []
         self.nudges = 0
-        self.root = reader.listing(reader.bundle.indexes["index.md"], "index.md", q.labels)
+        self.root = reader.listing(
+            reader.bundle.indexes["index.md"], "index.md", q.labels, q.past_ok, q.as_of
+        )
         telemetry.record({"citetrail.offered": reader.offered(self.root, "index.md")})
         self.messages = [
             {"role": "system", "content": SYSTEM},
@@ -88,7 +90,7 @@ class Agent:
         return Answer(
             "cited",
             text,
-            [citation(c) for c in cited],
+            [citation(c, self.reader.end(c)) for c in cited],
             trace=self.trace,
             reasoning=self.reasoning,
         )
@@ -105,7 +107,7 @@ class Agent:
                 return self.reader.open(
                     reply["path"],
                     q.labels,
-                    q.past or q.include_superseded,
+                    q.past_ok,
                     self.read,
                     self.trace,
                     q.as_of,
