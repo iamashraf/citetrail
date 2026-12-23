@@ -13,7 +13,7 @@ from citetrail.bundle import Bundle
 from citetrail.ground import REASONS
 from citetrail.prompts import RETRIEVE_SYSTEM
 from citetrail.scope_gate import declines, kind_of
-from citetrail.sidecall import ask
+from citetrail.sidecall import JUDGE, ask
 from citetrail.span_judge import rejects, unmatched
 from conftest import Scripted
 from test_retrieve_first import CARDS, DECLINE, quote
@@ -144,10 +144,10 @@ def test_gate_skipped_when_little_time_remains(make_bundle):
 def test_gate_timeout_never_exceeds_deadline_minus_main_reserve(make_bundle):
     llm = Scripted(GENERAL, QUOTE)
     run(make_bundle, llm, scope_gate=True, deadline_ms=3600)
-    assert llm.opts[0]["timeout"] <= 1.6 and llm.opts[1]["timeout"] <= 3.6
+    assert llm.opts[0]["timeout"] <= 1.5 and llm.opts[1]["timeout"] <= 3.6
     llm = Scripted(GENERAL, QUOTE)
     run(make_bundle, llm, scope_gate=True, deadline_ms=60000)
-    assert llm.opts[0]["timeout"] == 3.0  # the cap
+    assert llm.opts[0]["timeout"] == 1.5  # the cap
 
 
 def test_gate_late_reply_is_fail_open_but_the_main_call_still_hits_the_deadline(make_bundle):
@@ -236,24 +236,60 @@ def test_judge_not_called_on_a_decline_or_an_unchecked_quote(make_bundle):
 
 def test_judge_skipped_when_little_time_remains():
     llm = Scripted()
-    assert ask(llm, "p", time.monotonic() + 0.5) == (None, "skipped", 0) and not llm.opts
+    assert ask(llm, "p", time.monotonic() + 0.6, JUDGE) == (None, "skipped", 0) and not llm.opts
 
 
-def test_judge_past_the_deadline_declines_with_deadline(make_bundle):
+def test_late_judge_keeps_the_cited_answer(make_bundle):
     class Slow(Scripted):
         def chat(self, messages, json_mode=False, **opts):
             if self.opts:
-                time.sleep(1.6)
+                time.sleep(1.9)
             return super().chat(messages, json_mode, **opts)
 
-    r = run(make_bundle, Slow(QUOTE, {"unmatched": ""}), span_judge=True, deadline_ms=1500)
-    assert r.declined and r.failures == ["deadline"]
+    r = run(make_bundle, Slow(QUOTE, {"unmatched": "waived"}), span_judge=True, deadline_ms=1800)
+    assert not r.declined and r.status == "cited"
+    assert any(t.startswith("span_judge: late ") for t in r.trace)
+
+
+def test_judge_timeout_leaves_a_reserve_before_the_deadline(make_bundle):
+    llm = Scripted(QUOTE, {"unmatched": ""})
+    run(make_bundle, llm, span_judge=True, deadline_ms=1800)
+    assert llm.opts[1]["timeout"] <= 1.8 - 0.2
+
+
+def test_production_deadline_skips_the_gate(make_bundle):
+    llm = Scripted(GENERAL, QUOTE)
+    r = run(make_bundle, llm, scope_gate=True, deadline_ms=2300)
+    assert len(llm.opts) == 1 and "scope_gate: skipped 0 ms" in r.trace
+
+
+def test_side_calls_run_inside_the_split_path_with_the_slot(make_bundle):
+    b = OKFBackend(
+        Bundle(make_bundle()), Scripted(GENERAL, QUOTE, {"unmatched": ""}),
+        mode="retrieve_first", scope_gate=True, span_judge=True,
+    )  # fmt: skip
+    finish = b.prepare(Q, labels=frozenset({"public"}))
+    assert not b.llm.opts  # nothing before the slot
+    assert not finish(5000).declined and len(b.llm.opts) == 3
+
+
+def test_strict_flags_and_agent_mode_warning(tmp_path, caplog):
+    from test_answer import SOURCE, build
+
+    build(SOURCE, tmp_path / "kb")
+    base = "backend: okf\nbundle: kb\nmodel: m\nbase_url: http://x\nnum_ctx: 1\nmax_steps: 2\n"
+    (tmp_path / "config.yaml").write_text(base + 'scope_gate: "false"\n')
+    with pytest.raises(ValueError, match="scope_gate"):
+        load_backend(tmp_path / "config.yaml")
+    (tmp_path / "config.yaml").write_text(base + "span_judge: true\nmode: agent\n")
+    load_backend(tmp_path / "config.yaml")
+    assert "only apply in mode retrieve_first" in caplog.text
 
 
 def test_judge_cap_is_not_the_deadline(make_bundle):
     llm = Scripted(QUOTE, {"unmatched": ""})
     r = run(make_bundle, llm, span_judge=True, deadline_ms=30000)
-    assert llm.opts[1]["timeout"] == 3.0 and not r.declined
+    assert llm.opts[1]["timeout"] == 1.5 and not r.declined
 
 
 def test_both_on_is_three_calls_and_gate_decline_is_one(make_bundle):
@@ -270,6 +306,7 @@ def test_rejects_rules():
     assert rejects("charge", q, quote_)
     assert not rejects("moving money", q, quote_)  # "money" is in the quote
     assert rejects("charge for", q, quote_) and not rejects("charge", "other question", quote_)
+    assert not rejects("arge", "is there a charge", "No fee applies.")  # a word fragment
     assert rejects("charge for moving money", q, quote_, any_stem=True)
     assert not rejects("charge for moving money", q, quote_)
     assert not rejects("the of", "the of", "x")  # stop words only

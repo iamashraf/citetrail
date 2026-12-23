@@ -17,16 +17,22 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import cast
 
-from citetrail import documents_api, telemetry
+from citetrail import documents_api, serve_ground, telemetry
+from citetrail.admission import Admission
+from citetrail.answer_cache import AnswerCache, Flights
 from citetrail.bundle import Bundle
-from citetrail.capabilities import BundleBackend, capabilities
-from citetrail.errors import RETRY, RETRY_MS, UNAVAILABLE, Invalid, Unsupported
-from citetrail.ground import ground
+from citetrail.capabilities import BundleBackend, capabilities, with_load
+from citetrail.errors import RETRY, UNAVAILABLE, Invalid, Unsupported
 from citetrail.ground_request import MAX_BODY_BYTES, validate
 from citetrail.ingest import Store
+from citetrail.readiness import ready
 
 HOST = "127.0.0.1"
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
+# distinct questions searching at once (the queue bounds those that wait). Over it: 429 busy, with
+# Retry-After from the model wait, not from the search wait.
+MAX_PREPARING = 16
+MAX_FOLLOWERS = 128  # threads that wait on another caller's identical question
 READY_TTL_S = 5.0  # how long a model reachability answer is reused
 ROUTES = {
     ("POST", "/v1/ground"): "ground",
@@ -53,31 +59,6 @@ class IdentityRefused(Exception):
 def san_allowed(cert: dict, allowed) -> bool:
     """True if the cert's subjectAltName holds a URI equal to an allowed value. Exact match only."""
     return any(kind == "URI" and value in allowed for kind, value in cert.get("subjectAltName", ()))
-
-
-def ready(server: _Server) -> bool:
-    """Bundle loaded and versioned, and the model (if it can be pinged) reachable.
-
-    The model answer is cached for READY_TTL_S so /readyz cannot be used to hammer it. Never
-    calls generate: ping is a metadata request. Any failure is False, with no detail.
-    """
-    try:
-        if not server.backend.bundle.index_version:
-            return False
-        ping = getattr(server.backend.llm, "ping", None)
-        if ping is None:
-            return True
-        with server.ready_lock:
-            now = server.clock()
-            if server.ready_cache is None or now - server.ready_cache[0] >= READY_TTL_S:
-                try:
-                    ping()
-                    server.ready_cache = (now, True)
-                except Exception:
-                    server.ready_cache = (now, False)
-            return server.ready_cache[1]
-    except Exception:
-        return False
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -160,16 +141,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(422, {"error": "unsupported_field", "field": str(err)})
             status = {"content_type": 415, "too_large": 413}.get(str(err), 422)
             return self._send(status, {"error": "invalid", "field": str(err)})
-        if not self.srv.slots.acquire(blocking=False):
-            return self._send(429, {"error": "busy", "retry_after_ms": RETRY_MS}, RETRY)
         try:
-            # deadline_ms is the time left when the host sent it: the body read counts against it
-            request["deadline_ms"] -= round((time.monotonic() - self.received) * 1000)
-            return self._send(200, ground(self.srv.backend, request))
+            # deadline_ms is the time left when the host sent it: it counts from the first byte
+            return serve_ground.run(self, request)
         except Exception:  # model down, bad reply, any bug: one fixed body
             return self._send(503, UNAVAILABLE, RETRY)
-        finally:
-            self.srv.slots.release()
 
     def _route(self) -> int:
         path, _, query = self.path.partition("?")
@@ -188,11 +164,11 @@ class Handler(BaseHTTPRequestHandler):
             case "ground":
                 return self._ground()
             case "capabilities":
-                return self._send(200, self.srv.capabilities)
+                return self._send(200, with_load(self.srv.capabilities, self.srv.admission.load()))
             case "healthz":
                 return self._send(200, {"status": "ok"})
             case _:
-                if ready(self.srv):
+                if ready(self.srv, READY_TTL_S):
                     return self._send(200, {"status": "ready"})
                 return self._send(503, UNAVAILABLE, RETRY)
 
@@ -224,8 +200,12 @@ class _Server(ThreadingHTTPServer):
     store: Store | None = None
     token: str | None = None
     write_token: str | None = None
-    max_concurrency: int = 2
-    slots: threading.BoundedSemaphore
+    max_concurrency: int = 1
+    admission: Admission
+    cache: AnswerCache
+    flights: Flights
+    preparing: threading.BoundedSemaphore  # leaders that are searching, before their model call
+    followers: threading.BoundedSemaphore  # threads that share a leader's call
     clock: Callable[[], float]
     ready_lock: threading.Lock
     ready_cache: tuple[float, bool] | None = None
@@ -245,6 +225,10 @@ class _Server(ThreadingHTTPServer):
         backend = self.backend.with_bundle(bundle)  # same model and settings, the new bundle
         self._live = (backend, capabilities(backend, self.max_concurrency, self.store))
 
+    def server_close(self) -> None:
+        self.admission.close()
+        super().server_close()
+
     def get_request(self):
         conn, addr = self.socket.accept()
         if self.tls:
@@ -261,16 +245,21 @@ def make_server(
     token: str | None,
     host: str = HOST,
     port: int = 0,
-    max_concurrency: int = 2,
+    max_concurrency: int = 1,
     tls: ssl.SSLContext | None = None,
     client_sans: tuple[str, ...] = (),
     write_token: str | None = None,
     write_sans: tuple[str, ...] = (),
     store: Store | None = None,
+    queue_max: int = 0,
+    min_service_s: float = 1.0,
+    service_s: float | None = None,
+    cache_ttl_s: float = 300.0,
 ) -> ThreadingHTTPServer:
     """No token is allowed only on a loopback address, and never with TLS (the second factor).
 
     A write token turns ingest on: it needs a store, and it must differ from the read token.
+    max_concurrency is the number of model slots; queue_max the callers that may wait for one.
     """
     if tls is not None and token is None:
         raise ValueError("mutual TLS needs a bearer token as the second factor")
@@ -291,6 +280,9 @@ def make_server(
     server._live = (backend, capabilities(backend, max_concurrency, store))
     if store is not None:
         store.on_change = server.swap  # inside the writer lock: swaps arrive in write order
-    server.slots = threading.BoundedSemaphore(max_concurrency)
     server.clock, server.ready_lock, server.ready_cache = time.monotonic, threading.Lock(), None
+    server.admission = Admission(max_concurrency, queue_max, min_service_s, service_s, server.clock)
+    server.cache, server.flights = AnswerCache(cache_ttl_s, clock=server.clock), Flights()
+    server.preparing = threading.BoundedSemaphore(MAX_PREPARING)
+    server.followers = threading.BoundedSemaphore(MAX_FOLLOWERS)
     return server

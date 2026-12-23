@@ -1,5 +1,7 @@
 """Retrieve-first: search, then ONE model call that quotes shown text word for word or declines."""
 
+from dataclasses import dataclass
+
 from citetrail import grounding, scope_gate, span_judge, telemetry
 from citetrail.bundle import Concept
 from citetrail.contract import Answer
@@ -8,6 +10,52 @@ from citetrail.prompts import MAX_QUOTE_TOKENS, RETRIEVE_SYSTEM
 from citetrail.reader import Reader
 from citetrail.retrieve import QUERY_TIMEOUT, Retriever, excerpt
 from citetrail.support import Query, chat, citation, declined, parse_reply, time_left
+
+
+@dataclass
+class Pending:
+    """Search and reading are done; only the model call is left. run() is what needs a slot."""
+
+    reader: Reader
+    q: Query
+    messages: list[dict[str, str]]
+    read: dict[str, Concept]
+    trace: list[str]
+    gate: bool = False  # config scope_gate: one short call on the question first
+    judge: bool = False  # config span_judge: one short call on an accepted answer
+
+    def run(self, llm: LLMClient, end: float | None) -> Answer:
+        """end is the latest deadline of the callers waiting (time.monotonic())."""
+        added = 0  # ms the optional side calls cost this request
+        if self.gate:
+            label, ms = scope_gate.classify(llm, self.q.question, end)
+            added += ms
+            self.trace.append(f"scope_gate: {label} {ms} ms")
+            if scope_gate.declines(label):
+                telemetry.record({"citetrail.added_ms": added})
+                return declined("out_of_scope", self.trace)
+        left = time_left(end)
+        if left and left["timeout"] <= 0:  # the queue ate the time: the model is never asked
+            return declined("deadline", self.trace)
+        with telemetry.span("chat"):
+            raw = chat(llm, self.messages, end, temperature=0, num_predict=MAX_QUOTE_TOKENS, **left)
+        if raw is None:
+            return declined("deadline", self.trace)
+        answer = _check(self.reader, self.q, raw, self.read, self.trace)
+        if self.judge and answer.status == "cited":
+            answer, ms = self._judged(llm, answer, end)
+            added += ms
+        if added:
+            telemetry.record({"citetrail.added_ms": added})
+        return answer
+
+    def _judged(self, llm: LLMClient, answer: Answer, end: float | None) -> tuple[Answer, int]:
+        """Drop the answer when the blind judge names a question part the quote cannot answer.
+        A judge that is late, skipped or unusable keeps it."""
+        title = "; ".join(c.heading_path for c in answer.citations)
+        label, ms = span_judge.judge(llm, self.q.question, title, answer.answer, end)
+        self.trace.append(f"span_judge: {label} {ms} ms")
+        return (declined("unanswered", self.trace) if label == "rejected" else answer), ms
 
 
 def retrieve_first(
@@ -19,6 +67,20 @@ def retrieve_first(
     gate: bool = False,
     judge: bool = False,
 ) -> Answer:
+    got = prepare(reader, retriever, k, q, gate, judge)
+    return got if isinstance(got, Answer) else got.run(llm, q.end)
+
+
+def prepare(
+    reader: Reader,
+    retriever: Retriever,
+    k: int,
+    q: Query,
+    gate: bool = False,
+    judge: bool = False,
+) -> Answer | Pending:
+    """Everything before the model call: search (and the query embedding) and the file reads.
+    An Answer when the question is settled without the model."""
     past = q.past_ok
     read: dict[str, Concept] = {}
     trace: list[str] = []
@@ -26,14 +88,6 @@ def retrieve_first(
     telemetry.record({"citetrail.offered": list(read)})
     if not shown:
         return declined("model_declined", trace)
-    added = 0  # ms the optional side calls cost this request
-    if gate:
-        label, ms = scope_gate.classify(llm, q.question, q.end)
-        added += ms
-        trace.append(f"scope_gate: {label} {ms} ms")
-        if scope_gate.declines(label):
-            telemetry.record({"citetrail.added_ms": added})
-            return declined("out_of_scope", trace)
     left = time_left(q.end)
     if left and left["timeout"] <= 0:
         return declined("deadline", trace)
@@ -44,29 +98,7 @@ def retrieve_first(
             "content": f"Today is {q.today}.\nQuestion: {q.question}\n\n" + "\n\n".join(shown),
         },
     ]
-    with telemetry.span("chat"):
-        raw = chat(llm, messages, q.end, temperature=0, num_predict=MAX_QUOTE_TOKENS, **left)
-    if raw is None:
-        return declined("deadline", trace)
-    answer = _check(reader, q, raw, read, trace)
-    if judge and answer.status == "cited":
-        answer = _judge(llm, q, answer, trace, added)
-    elif added:
-        telemetry.record({"citetrail.added_ms": added})
-    return answer
-
-
-def _judge(llm: LLMClient, q: Query, answer: Answer, trace: list[str], added: int) -> Answer:
-    """Drop an answer when the blind judge names a question part the quote cannot answer."""
-    title = "; ".join(c.heading_path for c in answer.citations)
-    label, ms = span_judge.judge(llm, q.question, title, answer.answer, q.end)
-    trace.append(f"span_judge: {label} {ms} ms")
-    telemetry.record({"citetrail.added_ms": added + ms})
-    if label == "rejected":
-        return declined("unanswered", trace)
-    if label == "late" and time_left(q.end).get("timeout", 1) <= 0:
-        return declined("deadline", trace)
-    return answer
+    return Pending(reader, q, messages, read, trace, gate, judge)
 
 
 def _shown(

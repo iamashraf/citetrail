@@ -126,3 +126,26 @@ def backend_for(make_bundle):
 
 from ingest_support import api, mtls, start, store  # noqa: E402, F401
 from retain_support import ab  # noqa: E402, F401
+
+
+@pytest.fixture
+def serve(make_bundle):
+    """boot(model, slots, tls, **make_server kw) -> (model, server, url), on a fake model."""
+    from citetrail.server import make_server
+    from load_support import TOKEN, FakeModel
+
+    started = []
+
+    def boot(model=None, slots=1, tls=None, backend=None, **kw):
+        model = model or (backend.llm if backend else FakeModel())
+        backend = backend or OKFBackend(Bundle(make_bundle()), model)
+        server = make_server(backend, TOKEN, "127.0.0.1", 0, slots, tls, **kw)
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+        started.append(server)
+        scheme = "https" if tls else "http"
+        return model, server, f"{scheme}://127.0.0.1:{server.server_address[1]}"
+
+    yield boot
+    for server in started:
+        server.shutdown()
+        server.server_close()

@@ -45,12 +45,39 @@ def ask(question: str, config: Config = CONFIG, verified: Verified = False):
     typer.echo("path:\n  " + "\n  ".join(a.trace))
 
 
+def serve_limits(cfg: dict, slots: int | None) -> tuple[int, dict]:
+    """The model slots, and the queue and cache settings for make_server, from the config file.
+    --max-concurrency wins over model_slots. A wrong value is a ValueError, never a guess."""
+    slots = slots if slots is not None else cfg.get("model_slots", 1)
+    limits = {
+        "queue_max": cfg.get("queue_max", 0),
+        "min_service_s": cfg.get("min_service_s", 1.0),
+        "cache_ttl_s": cfg.get("answer_ttl_s", 300.0),
+        "service_s": cfg.get("service_s"),
+    }
+    whole = lambda v, low: type(v) is int and v >= low  # noqa: E731
+    number = lambda v, low: type(v) in (int, float) and v >= low  # noqa: E731
+    if not whole(slots, 1):
+        raise ValueError("model_slots (or --max-concurrency) must be a whole number, at least 1")
+    if not whole(limits["queue_max"], 0):
+        raise ValueError("queue_max must be a whole number, 0 or more")
+    if not number(limits["min_service_s"], 0.001):
+        raise ValueError("min_service_s must be a number of seconds above 0")
+    if limits["service_s"] is not None and not number(limits["service_s"], 0.001):
+        raise ValueError("service_s must be a number of seconds above 0")
+    if not number(limits["cache_ttl_s"], 0):
+        raise ValueError("answer_ttl_s must be a number of seconds, 0 or more (0 turns it off)")
+    return slots, limits
+
+
 @app.command()
 def serve(
     config: Config = CONFIG,
     host: str = webserver.HOST,
     port: int = 8765,
-    max_concurrency: int = 2,
+    max_concurrency: Annotated[
+        int | None, typer.Option(help="model slots; default model_slots in the config, else 1")
+    ] = None,
     tls_cert: Annotated[Path | None, typer.Option(help="server certificate (PEM)")] = None,
     tls_key: Annotated[Path | None, typer.Option(help="server private key (PEM)")] = None,
     tls_client_ca: Annotated[Path | None, typer.Option(help="CA that signs client certs")] = None,
@@ -126,9 +153,10 @@ def serve(
             store = ingest.Store(source, bundle_path, labels)
             store.start()  # rebuild from source before the first request
         backend = load_backend(config)
+        slots, limits = serve_limits(load_config(config), max_concurrency)
         server = webserver.make_server(
-            backend, token, host, port, max_concurrency, context, tuple(tls_client_san or ()),
-            write_token, tuple(tls_ingest_san or ()), store,
+            backend, token, host, port, slots, context, tuple(tls_client_san or ()),
+            write_token, tuple(tls_ingest_san or ()), store, **limits,
         )  # fmt: skip
     except ValueError as err:
         refuse(str(err))

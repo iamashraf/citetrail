@@ -1,134 +1,186 @@
 """Replay harness for the unanswerable-gap window: scope_gate and span_judge against a live Ollama.
 
 BY HAND ONLY. It calls the model at --base-url (no default, so nothing runs by accident) once per
-question and variant, one variant at a time. Nothing here is imported by the app or the tests
-except summarise(), which is pure.
+question and variant, one variant at a time. It refuses to start on a blocked port, a full swap or
+another heavy model in Ollama. The base variant runs first; with --reference its outcomes are
+checked against a saved run before any other variant starts.
 
-  uv run python scripts/gap_experiment.py --base-url http://HOST:PORT --out reports/gap
+  uv run python scripts/gap_experiment.py --base-url http://HOST:PORT \
+      --questions data/eval/answers_tune.jsonl --reference s5.jsonl --out reports/gap
 
-Writes <out>/<variant>.jsonl (one graded row per question, with wall_ms and the side-call ms) and
-<out>/table.md (per-mechanism table against the base variant). Rows hold question text: keep the
-output out of logs and commits.
+--questions is required. A path containing "sealed" or "frozen" is refused without --allow-sealed.
+--deadline-ms (default 2300, Synapse's) is passed to every question; 0 means none. Under it a side
+call that does not fit is skipped, and the table counts those.
+
+Writes <out>/<variant>.jsonl (graded rows, with answer_ms, source and the judge's raw span) and
+<out>/table.md. Rows hold question text: keep the output out of logs and commits.
 """
 
 import argparse
+import dataclasses
 import json
 import sys
-import tempfile
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import gap_report  # noqa: E402
+import httpx  # noqa: E402
+import yaml  # noqa: E402
+from latency_host import refusals  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
 VARIANTS = {
     "base": (False, False),
     "gate": (True, False),
     "judge": (False, True),
     "both": (True, True),
 }
-SLOW = 2500  # ms: the latency budget the share is measured against
-SIDE_FAULT = ("unusable", "error", "late")  # a side call that gave nothing usable (fail-open)
+BLOCKED_PORTS = frozenset({8000, 8720, 8730, 8740, 8741})  # other providers' ports
+HELD_OUT = ("sealed", "frozen")
+JUDGE_PROMPT_START = "A bank will send the passage below"
 
 
-def side_ms(row: dict) -> tuple[int, int, int]:
-    """(ms the side calls added, side calls that ran, of which gave nothing usable)."""
-    ms = ran = bad = 0
-    for line in row.get("trace", []):
-        name, _, rest = line.partition(": ")
-        if name in ("scope_gate", "span_judge"):
-            label, _, tail = rest.rpartition(" ms")[0].rpartition(" ")
-            ms += int(tail)
-            if label != "skipped":
-                ran += 1
-                bad += label in SIDE_FAULT
-    return ms, ran, bad
+class Recorder:
+    """Wraps the model client: keeps this question's replies so the raw span can be stored."""
+
+    def __init__(self, inner):
+        self.inner, self.calls = inner, []
+
+    def chat(self, messages, json_mode=False, **opts):
+        reply = self.inner.chat(messages, json_mode, **opts)
+        self.calls.append((messages[0]["content"], reply))
+        return reply
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
 
 
-def _pct(values: list[int], q: int) -> int:
-    """Nearest-rank percentile."""
-    return sorted(values)[max(0, -(-q * len(values) // 100) - 1)] if values else 0
+class Timed:
+    """The backend as eval.grade sees it, with the deadline passed and the answer time kept
+    apart from grading (the grader's own model call is not part of the answer)."""
+
+    def __init__(self, backend, deadline_ms: int):
+        self.backend, self.deadline_ms, self.answer_ms = backend, deadline_ms, 0
+
+    def answer(self, question, **kw):
+        start = time.monotonic()
+        try:
+            return self.backend.answer(question, deadline_ms=self.deadline_ms or None, **kw)
+        finally:
+            self.answer_ms = round((time.monotonic() - start) * 1000)
 
 
-def summarise(base: list[dict], rows: list[dict], hard_prefix: str = "h") -> dict:
-    """The per-mechanism numbers of one variant against the base rows."""
-    was = {r["id"]: r["outcome"] for r in base}
-    caught = [
-        r["id"] for r in rows if r["outcome"] == "declined" and was.get(r["id"]) == "false_answer"
-    ]
-    lost = [r["id"] for r in rows if was.get(r["id"]) == "correct" and r["outcome"] != "correct"]
-    ran = bad = 0
-    for r in rows:
-        _, n, b = side_ms(r)
-        ran, bad = ran + n, bad + b
-    added = [side_ms(r)[0] for r in rows]
-    wall = [r["wall_ms"] for r in rows if "wall_ms" in r]
-    return {
-        "false_answers": sum(r["outcome"] == "false_answer" for r in rows),
-        "correct": sum(r["outcome"] == "correct" for r in rows),
-        "caught": sorted(caught),
-        "correct_lost": sorted(lost),
-        "hard_negatives_lost": sorted(i for i in lost if i.startswith(hard_prefix)),
-        "unusable_rate": round(bad / ran, 3) if ran else 0.0,
-        "added_ms_p50": _pct(added, 50),
-        "added_ms_p95": _pct(added, 95),
-        "share_under_2_5s": round(sum(w < SLOW for w in wall) / len(wall), 3) if wall else 0.0,
+def check_questions(paths: list[Path], allow_sealed: bool) -> None:
+    for p in paths:
+        if not allow_sealed and any(w in str(p).lower() for w in HELD_OUT):
+            sys.exit(f"refused: {p} is held out ({'/'.join(HELD_OUT)}); pass --allow-sealed")
+
+
+def check_host(base_url: str, models: set[str]) -> None:
+    """Exit unless it is safe to put a heavy job on this host."""
+    why = []
+    if (port := httpx.URL(base_url).port) in BLOCKED_PORTS:
+        why.append(f"port {port} belongs to another provider")
+    with httpx.Client(base_url=base_url) as http:
+        why += refusals(http, models)
+    if why:
+        sys.exit("refused: " + "; ".join(why))
+
+
+def span_of(recorder: Recorder) -> str | None:
+    from citetrail.span_judge import unmatched
+
+    for prompt, reply in recorder.calls:
+        if prompt.startswith(JUDGE_PROMPT_START):
+            return unmatched(reply)
+    return None
+
+
+def reproduces(rows: list[dict], reference: Path) -> list[str]:
+    """Ids whose outcome differs from the saved run. A row that hit the deadline is no evidence."""
+    saved = {
+        r["id"]: r["outcome"] for r in map(json.loads, reference.read_text().splitlines()) if r
     }
+    return sorted(
+        r["id"] for r in rows
+        if r["id"] in saved and r["outcome"] != saved[r["id"]]
+        and "deadline" not in r.get("failures", [])
+    )  # fmt: skip
 
 
-def table(base: list[dict], runs: dict[str, list[dict]], hard_prefix: str = "h") -> str:
-    lines = [
-        "| variant | false answers | correct | caught | correct lost | hard negatives lost "
-        "| unusable rate | added ms p50 | p95 | share < 2.5 s |",
-        "|---|" + "---|" * 9,
-    ]
-    for name, rows in runs.items():
-        s = summarise(base, rows, hard_prefix)
-        lines.append(
-            f"| {name} | {s['false_answers']} | {s['correct']} | {' '.join(s['caught'])} "
-            f"| {' '.join(s['correct_lost'])} | {' '.join(s['hard_negatives_lost'])} "
-            f"| {s['unusable_rate']} | {s['added_ms_p50']} | {s['added_ms_p95']} "
-            f"| {s['share_under_2_5s']} |"
-        )
-    return "\n".join(lines)
-
-
-def _backend(config: Path, base_url: str):
-    import yaml
-
-    from citetrail.backend import load_backend, load_config
-
-    cfg = load_config(config) | {"base_url": base_url}
-    with tempfile.NamedTemporaryFile("w", dir=config.parent, suffix=".yaml") as tmp:
-        tmp.write(yaml.safe_dump(cfg))  # relative bundle path still resolves from config.parent
-        tmp.flush()
-        return load_backend(Path(tmp.name)), cfg
+def run_variant(
+    name, backend, timed, recorder, questions, judge, out_path, evaluation
+) -> list[dict]:
+    backend.scope_gate, backend.span_judge = VARIANTS[name]
+    rows = []
+    with out_path.open("w") as out:
+        for i, q in enumerate(questions, 1):
+            recorder.calls.clear()
+            row = evaluation.grade(q, timed, judge)
+            row |= {"answer_ms": timed.answer_ms, "source": q["_source"], "span": span_of(recorder)}
+            rows.append(row)
+            out.write(json.dumps(row) + "\n")
+            out.flush()
+            print(f"{name} {i}/{len(questions)} {q['id']} {row['outcome']}", file=sys.stderr)
+            if i % 10 == 0 and (
+                paid := [gap_report.side_ms(r)[0] for r in rows if gap_report.side_ms(r)[1]]
+            ):
+                print(
+                    f"  side calls so far: mean {sum(paid) // len(paid)} ms over {len(paid)} rows",
+                    file=sys.stderr,
+                )
+    return rows
 
 
 def main() -> None:
     from citetrail import eval as evaluation
+    from citetrail import sidecall
+    from citetrail.backend import load_backend, load_config
     from citetrail.llm import OllamaClient
 
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("--base-url", required=True)
+    ap.add_argument("--questions", type=Path, nargs="+", required=True)
     ap.add_argument("--config", type=Path, default=ROOT / "config.yaml")
-    ap.add_argument("--questions", type=Path, nargs="+")
-    ap.add_argument("--variants", default="base,gate,judge,both")
-    ap.add_argument("--out", type=Path, default=Path("reports/gap"))
+    ap.add_argument("--variants", default="gate,judge,both", help="base always runs first")
+    ap.add_argument("--out", type=Path, default=ROOT / "reports/gap")
+    ap.add_argument("--reference", type=Path, help="saved base rows (jsonl with id, outcome)")
+    ap.add_argument("--deadline-ms", type=int, default=2300)
     ap.add_argument("--hard-prefix", default="h", help="ids starting with this are hard negatives")
     ap.add_argument("--no-judge", action="store_true", help="strict must_contain match only")
+    ap.add_argument("--allow-sealed", action="store_true")
+    for field in ("min_call", "cap", "reserve"):
+        ap.add_argument(f"--gate-{field.replace('_', '-')}", type=float)
+        ap.add_argument(f"--judge-{field.replace('_', '-')}", type=float)
     args = ap.parse_args()
-    data = ROOT / "data/eval"
-    paths = args.questions or [
-        p
-        for p in [data / "answers_tune.jsonl", *sorted(data.glob("answers_fresh*.jsonl"))]
-        if p.exists()
-    ]
-    questions = [q for p in paths for q in evaluation.load_questions(p)]
-    names = args.variants.split(",")
+    check_questions(args.questions, args.allow_sealed)
+    names = ["base", *[n for n in args.variants.split(",") if n not in ("", "base")]]
     if unknown := set(names) - set(VARIANTS):
         sys.exit(f"unknown variant: {sorted(unknown)}")
-    backend, cfg = _backend(args.config, args.base_url)
+    for which, attr in (("gate", "GATE"), ("judge", "JUDGE")):
+        given = {f: getattr(args, f"{which}_{f}") for f in ("min_call", "cap", "reserve")}
+        setattr(
+            sidecall,
+            attr,
+            dataclasses.replace(
+                getattr(sidecall, attr), **{k: v for k, v in given.items() if v is not None}
+            ),
+        )
+    cfg = load_config(args.config) | {"base_url": args.base_url}
+    check_host(args.base_url, {cfg["model"], cfg.get("embed_model", "")})
+    questions = [
+        q | {"_source": p.stem} for p in args.questions for q in evaluation.load_questions(p)
+    ]
+    tmp = args.config.parent / f".gap-config-{time.time_ns()}.yaml"
+    tmp.write_text(yaml.safe_dump(cfg))  # same folder: the bundle path stays relative to it
+    try:
+        backend = load_backend(tmp)
+    finally:
+        tmp.unlink()
+    recorder = backend.llm = Recorder(backend.llm)
+    timed = Timed(backend, args.deadline_ms)
     judge = (
         None
         if args.no_judge
@@ -137,21 +189,14 @@ def main() -> None:
     args.out.mkdir(parents=True, exist_ok=True)
     runs: dict[str, list[dict]] = {}
     for name in names:  # one variant at a time: the model is one GPU
-        backend.scope_gate, backend.span_judge = VARIANTS[name]
-        rows = runs[name] = []
-        with (args.out / f"{name}.jsonl").open("w") as out:
-            for i, q in enumerate(questions, 1):
-                start = time.monotonic()
-                row = evaluation.grade(q, backend, judge)
-                row["wall_ms"] = round((time.monotonic() - start) * 1000)  # includes the judge
-                rows.append(row)
-                out.write(json.dumps(row) + "\n")
-                out.flush()
-                print(f"{name} {i}/{len(questions)} {q['id']} {row['outcome']}", file=sys.stderr)
-    if "base" in runs:
-        text = table(runs["base"], runs, args.hard_prefix)
-        (args.out / "table.md").write_text(text + "\n")
-        print(text)
+        runs[name] = run_variant(
+            name, backend, timed, recorder, questions, judge, args.out / f"{name}.jsonl", evaluation
+        )
+        if name == "base" and args.reference and (diff := reproduces(runs[name], args.reference)):
+            sys.exit(f"base does not reproduce the reference on {len(diff)} ids, stopping: {diff}")
+    text = gap_report.table(runs["base"], runs, args.hard_prefix)
+    (args.out / "table.md").write_text(text + "\n")
+    print(text)
 
 
 if __name__ == "__main__":

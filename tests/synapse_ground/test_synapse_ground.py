@@ -102,12 +102,13 @@ class LongRetryAfter(Recording):
 class Citetrail:
     def __init__(
         self, bundle, script, requests, port=0, token=TOKEN, max_concurrency=2, handler=Recording,
-        tls=None,
+        tls=None, queue_max=32,
     ):  # fmt: skip
         self.model = Model(script)
         self.server = make_server(
-            OKFBackend(bundle, self.model), token, "127.0.0.1", port, max_concurrency, tls
-        )
+            OKFBackend(bundle, self.model), token, "127.0.0.1", port, max_concurrency, tls,
+            queue_max=queue_max,
+        )  # fmt: skip
         self.server.seen = self.seen = []  # every valid, authorised /v1/ground body
         self.server.requests = requests  # (method, path, status) of every request, in order
         self.server.RequestHandlerClass = handler
@@ -558,7 +559,7 @@ class Test429:
     def test_busy_citetrail_is_503_at_once_and_the_breaker_keeps_to_retry_after_capped_at_30(
         self, rig
     ):
-        rig.start_ct(max_concurrency=1, handler=LongRetryAfter)  # sends Retry-After: 120
+        rig.start_ct(max_concurrency=1, queue_max=0, handler=LongRetryAfter)  # Retry-After: 120
         rig.start_synapse()
         held = hold_the_only_slot(rig)
         t0 = time.monotonic()
@@ -578,7 +579,7 @@ class Test429:
     def test_with_citetrails_own_retry_after_of_1_the_breaker_lets_one_probe_through_after_it(
         self, rig
     ):
-        rig.start_ct(max_concurrency=1)
+        rig.start_ct(max_concurrency=1, queue_max=0)
         rig.start_synapse()
         held = hold_the_only_slot(rig)
         assert rig.ask(PUBLIC_Q)["status"] == 503 and rig.count("POST", "/v1/ground", 429) == 1

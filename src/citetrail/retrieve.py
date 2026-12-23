@@ -119,6 +119,12 @@ class Retriever:
                     self._cache, self._bundle.index_version, self._embedder.model, vectors
                 )
 
+    def degraded(self) -> bool:
+        """Meaning search is configured but not in use now (still building, or in cooldown)."""
+        return self._embedder is not None and (
+            self._dense is None or self._clock() < self._retry_at
+        )
+
     def _dense_scores(self, query: str, paths: set[str], timeout: float) -> dict[str, float] | None:
         """Scores by path, or None when the embedding backend cannot be used right now."""
         if self._embedder is None or timeout <= 0:
@@ -136,6 +142,8 @@ class Retriever:
             self._retry_at = self._clock() + COOLDOWN
         except ValueError:  # the model now answers with another size than the index holds
             self._shared.vectors.clear()
+            if clear := getattr(self._embedder, "clear", None):
+                clear()  # kept query vectors have the old size too
             self._dense, self._retry_at = None, self._clock()
         return None
 

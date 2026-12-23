@@ -18,7 +18,7 @@ def judge(
     """(label, elapsed ms). Label: rejected, accepted, unusable, skipped, late or error."""
     text = sidecall.prompt("span_judge.txt", question=question, title=title, quote=quote)
     with telemetry.span("span_judge"):
-        raw, status, ms = sidecall.ask(llm, text, end)
+        raw, status, ms = sidecall.ask(llm, text, end, sidecall.JUDGE)
     if raw is None:
         return status, ms
     span = unmatched(raw)
@@ -46,8 +46,8 @@ def rejects(span: str, question: str, quote: str, any_stem: bool = False) -> boo
     is missing; it only exists so the replay can score both rules from one reply.
     """
     words = tokens(span)
-    if not words or _norm(span) not in _norm(question):
-        return False
+    if not words or not re.search(rf"(?<!\w){re.escape(_norm(span))}(?!\w)", _norm(question)):
+        return False  # not copied from the question, or only a fragment of a word
     in_quote = set(tokens(quote))
     missing = [w not in in_quote for w in words]
     return any(missing) if any_stem else all(missing)

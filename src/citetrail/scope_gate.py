@@ -6,7 +6,6 @@ from citetrail import sidecall, telemetry
 from citetrail.llm import LLMClient
 
 KINDS = ("general", "own_records", "action", "other")
-MAIN_RESERVE = 2.0  # seconds kept for the main call that follows
 
 
 def classify(llm: LLMClient, question: str, end: float | None) -> tuple[str, int]:
@@ -16,7 +15,7 @@ def classify(llm: LLMClient, question: str, end: float | None) -> tuple[str, int
     """
     with telemetry.span("scope_gate"):
         raw, status, ms = sidecall.ask(
-            llm, sidecall.prompt("scope_gate.txt", question=question), end, MAIN_RESERVE
+            llm, sidecall.prompt("scope_gate.txt", question=question), end, sidecall.GATE
         )
     if raw is None:
         return status, ms
