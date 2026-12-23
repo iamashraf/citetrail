@@ -51,7 +51,7 @@ def _shown(
         c
         for c in reader.bundle.concepts.values()
         if visible(c, q.labels)
-        and (past or q.as_of is not None or c.meta.get("status") != "deprecated")
+        and (past or c.meta.get("status") != "deprecated" or _in_force(reader, c, q))
     ]
     shown = []
     left = time_left(q.end).get("timeout", QUERY_TIMEOUT)
@@ -63,6 +63,10 @@ def _shown(
             head = text.split("\nRelated:\n")[0]  # the Related list only costs prompt tokens
             shown.append(head.replace(body, excerpt(body, q.question), 1))
     return shown
+
+
+def _in_force(reader: Reader, c: Concept, q: Query) -> bool:
+    return q.as_of is not None and reader.in_force(c, q.as_of)
 
 
 def _check(

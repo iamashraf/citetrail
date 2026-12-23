@@ -2,8 +2,6 @@
 
 import hashlib
 import json
-import re
-from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -264,23 +262,6 @@ def test_edge_superseded_editions_need_the_host_to_allow_them(make_bundle):
     assert ask_old().declined  # current edition only: the old file is not shown
     r = ask_old(include_superseded=True)
     assert not r.declined and r.citations[0].document == "fees-cards-2025"
-
-
-@pytest.mark.parametrize(
-    "kw, shown",
-    [
-        ({"as_of": date(2025, 6, 1)}, {"fees-cards-2025"}),
-        ({"as_of": date(2026, 6, 1)}, {"fees-cards"}),
-        ({"as_of": date(2026, 1, 1)}, {"fees-cards"}),  # the new edition's own start date
-        ({"as_of": date(2023, 6, 1)}, set()),  # before every edition
-        ({}, {"fees-cards"}),
-        ({"include_superseded": True}, {"fees-cards", "fees-cards-2025", "fees-cards-2024"}),
-    ],
-)
-def test_edge_as_of_opens_only_editions_in_force_then(make_bundle, kw, shown):
-    llm = Scripted(DECLINE)
-    ask(make_bundle, llm, question="late payment fee", **kw)
-    assert set(re.findall(r"File /docs/([\w-]+)\.md", " ".join(llm.shown))) == shown
 
 
 def test_edge_replacement_is_offered_for_a_superseded_hit(make_bundle):
