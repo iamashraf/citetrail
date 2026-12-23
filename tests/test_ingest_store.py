@@ -1,6 +1,6 @@
 """The ingest store without HTTP: revisions, tombstones, editions, listing."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 
 from citetrail import bundle as okf
 from citetrail import ingest
@@ -175,6 +175,33 @@ def test_list_filters_by_state_and_updated_since(store):
     assert [d["id"] for d in store.list(state="withdrawn")[0]] == ["fees-b"]
     assert store.list(since=datetime(2999, 1, 1, tzinfo=UTC))[0] == []
     assert len(store.list(since=datetime(2000, 1, 1, tzinfo=UTC))[0]) == 2
+
+
+def _since_ids(store, since):
+    return [d["id"] for d in store.list(since=since)[0]]
+
+
+def test_updated_since_never_misses_a_write_in_the_same_second_as_the_filter(store):
+    stamp = datetime.fromisoformat(store.put("fees-a", body())[0]["updated_at"])
+    # the stamp is whole seconds: a filter taken just before the write, in the same second, is
+    # later than the stamp as an instant
+    assert _since_ids(store, stamp + timedelta(milliseconds=950)) == ["fees-a"]
+    assert _since_ids(store, stamp) == ["fees-a"]  # exactly the second
+    assert _since_ids(store, stamp + timedelta(seconds=1)) == []
+
+
+def test_updated_since_floors_a_filter_with_a_zone_offset(store):
+    stamp = datetime.fromisoformat(store.put("fees-a", body())[0]["updated_at"])
+    zoned = (stamp + timedelta(milliseconds=500)).astimezone(
+        timezone(timedelta(hours=5, minutes=30))
+    )
+    assert _since_ids(store, zoned) == ["fees-a"]
+    assert _since_ids(store, zoned + timedelta(seconds=1)) == []
+
+
+def test_updated_since_far_in_the_future_is_empty(store):
+    store.put("fees-a", body())
+    assert _since_ids(store, datetime(2999, 1, 1, 0, 0, 0, 999000, tzinfo=UTC)) == []
 
 
 def test_state_carries_what_a_reconciler_needs_to_diff(store):
