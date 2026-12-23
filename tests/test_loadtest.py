@@ -65,7 +65,9 @@ def test_int_20_and_50_distinct_callers_are_answered_or_refused_at_once(rig, cal
     assert report["all_p99_ms"] < DEADLINE + 500  # none waited past its deadline
     assert report["server_shed_total"] == report["shed_503"]
     if callers == 50:
-        assert report["shed_503"] >= 10 and report["shed_p95_ms"] < 500  # refused fast
+        assert (
+            report["shed_503"] >= 10 and report["shed_p95_ms"] < 0.6 * DEADLINE
+        )  # refused with time left
         assert model.busy_s / wall > 0.6  # the slot was kept busy, not idle behind the queue
 
 
