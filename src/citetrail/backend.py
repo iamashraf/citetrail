@@ -13,7 +13,7 @@ from citetrail import telemetry
 from citetrail.agent import Agent
 from citetrail.bundle import Bundle
 from citetrail.contract import REFUSAL, Answer, Tier
-from citetrail.embeddings import Embedder
+from citetrail.embeddings import CachedEmbedder, Embedder
 from citetrail.llm import (
     WARM_TIMEOUT,
     EmbeddingUnavailable,
@@ -156,7 +156,9 @@ def load_backend(path: Path = Path("config.yaml")) -> OKFBackend:
     mode = cfg.get("mode", "agent")
     embedder = None
     if mode == "retrieve_first" and cfg.get("embed_model"):
-        embedder = OllamaEmbedder(cfg["embed_model"], cfg["base_url"], keep_alive=cfg["keep_alive"])
+        embedder = CachedEmbedder(
+            OllamaEmbedder(cfg["embed_model"], cfg["base_url"], keep_alive=cfg["keep_alive"])
+        )
     backend = OKFBackend(
         Bundle(root),
         llm,

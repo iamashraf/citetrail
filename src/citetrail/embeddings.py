@@ -9,7 +9,9 @@ import json
 import math
 import os
 import re
+import threading
 import uuid
+from collections import OrderedDict
 from pathlib import Path
 from typing import Protocol
 
@@ -29,6 +31,31 @@ class Embedder(Protocol):
     def embed(self, texts: list[str], timeout: float) -> list[Vector]:
         """One vector per text. Raises EmbeddingUnavailable when the backend cannot answer."""
         ...
+
+
+class CachedEmbedder:
+    """Keeps the vector of each single-text call (a query) in an LRU. A batch (the index build) and
+    a failure pass straight through. It outlives a bundle swap: a query vector does not depend on
+    the bundle."""
+
+    def __init__(self, inner: Embedder, size: int = 256):
+        self.model, self._inner, self._size = inner.model, inner, size
+        self._items: OrderedDict[str, Vector] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def embed(self, texts: list[str], timeout: float) -> list[Vector]:
+        if len(texts) != 1:
+            return self._inner.embed(texts, timeout)
+        with self._lock:
+            if (hit := self._items.get(texts[0])) is not None:
+                self._items.move_to_end(texts[0])
+                return [hit]
+        vector = self._inner.embed(texts, timeout)[0]
+        with self._lock:
+            self._items[texts[0]] = vector
+            while len(self._items) > self._size:
+                self._items.popitem(last=False)
+        return [vector]
 
 
 def _unit(vector: Vector) -> Vector:
