@@ -11,7 +11,7 @@ from citetrail import reader
 from citetrail.backend import OKFBackend
 from citetrail.reader import Reader
 from conftest import Scripted
-from retain_support import A, B
+from retain_support import A, B, doc
 
 SRC = Path(reader.__file__).parent
 DECLINE = {"action": "decline"}
@@ -62,3 +62,31 @@ def test_the_replacement_of_a_retained_edition_obeys_the_rule_too(ab, monkeypatc
     read: dict = {}
     text = Reader(ab.bundle).open(f"fees/{A}.md", P, False, read, [], None)
     assert read == {} and "CANARY-fees-b" not in text
+
+
+@pytest.fixture
+def narrowed(ab):
+    """M1: B was unrouted, then PUT again with labels the caller P does not hold."""
+    ab.withdraw(B, "unrouted")
+    ab.put(B, doc(B, labels=("public", "verified")))
+    return ab
+
+
+@pytest.mark.parametrize("mode", ["retrieve_first", "agent"])
+@pytest.mark.parametrize("kw", [{}, {"include_superseded": True}, {"as_of": date(2025, 6, 1)}])
+def test_a_superseded_edition_whose_successor_is_hidden_reaches_no_path(narrowed, mode, kw):
+    llm = Scripted(
+        {"action": "open", "path": f"/fees/{A}.md"}, {"action": "open", "path": "/fees/index.md"},
+        DECLINE, DECLINE, DECLINE,
+    )  # fmt: skip
+    OKFBackend(narrowed.bundle, llm, mode=mode).answer("fee", labels=P, **kw)
+    seen = " ".join(llm.shown)
+    assert LEAK not in seen and "CANARY-fees-b" not in seen and f"Fees {A}" not in seen
+
+
+def test_the_listings_of_a_hidden_successors_old_edition_are_empty_for_the_caller(narrowed):
+    r = Reader(narrowed.bundle)
+    section = narrowed.bundle.indexes["fees/index.md"]
+    for past in (False, True):
+        assert A not in r.listing(section, "fees/index.md", P, past, None)
+    assert A in r.listing(section, "fees/index.md", frozenset({"public", "verified"}), True, None)

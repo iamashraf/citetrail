@@ -79,12 +79,16 @@ class Reader:
         """THE edition rule, for every read path: may this caller be served this edition now?
 
         Labels first (its own), then the date (not yet effective on as_of is nothing), then a
-        superseded edition only when the request asked for the past or it was in force on as_of.
+        superseded edition only when its successor is open to the caller too (D7) and the request
+        asked for the past or it was in force on as_of.
         """
         if not self.listed(concept, labels, as_of):
             return False
         if concept.meta.get("status") != "deprecated":
             return True
+        newer = self._successor(concept)
+        if newer and not visible(newer, labels):  # a narrowed successor must not leave it wider
+            return False
         return past or bool(as_of and self.in_force(concept, as_of, labels))
 
     @staticmethod

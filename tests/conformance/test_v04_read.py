@@ -254,3 +254,12 @@ def test_e38_on_the_real_build_a_seed_whose_successor_is_gone_is_never_in_force(
 def test_a_seed_with_a_live_successor_reports_its_derived_end(tmp_path):
     old = evidence(_seeded(tmp_path, *SEEDS), "fees-sa", as_of="2025-06-01")["evidence"][0]
     assert old["superseded_by"] == "fees-sb" and old["valid_until"] == "2026-01-01"
+
+
+def test_m1_a_narrowed_successor_after_an_unroute_does_not_open_the_old_edition_wider(ab):
+    ab.withdraw(B, "unrouted")
+    ab.put(B, doc(B, labels=("public", "verified")))  # a plain PUT: E18 does not run on it
+    assert shown(ab, P, include_superseded=True) == set()  # B is hidden, so A is too
+    assert evidence(ab, A, P, include_superseded=True)["status"] == "none"
+    assert shown(ab, P, as_of="2025-06-01") == set()
+    assert shown(ab, PV, include_superseded=True) == {A, B}
