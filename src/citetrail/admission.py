@@ -102,10 +102,10 @@ class Admission:
     def _wait_s(self, position: int | None = None) -> float:
         """Seconds a job waits for a slot when position jobs are queued before it (default: all
         of them): 0 when a slot is free, else the jobs ahead (and those running) times the moving
-        average, shared across the slots. A queued job that a free worker is about to take does
-        not count: an idle server never makes a caller wait."""
+        average, shared across the slots. A queued job that no worker took yet counts: it will
+        take the free slot. An idle server (nothing running, nothing queued) never sheds."""
         queued = len(self._queue) if position is None else position
-        ahead = self._busy + max(0, queued - (self.slots - self._busy))
+        ahead = self._busy + queued
         if ahead < self.slots:
             return 0.0
         return (ahead - self.slots + 1) / self.slots * self._ewma
@@ -130,7 +130,7 @@ class Admission:
                 )
 
             return {
-                "queue_depth": len(self._queue),
+                "queue_depth": max(0, len(self._queue) - (self.slots - self._busy)),
                 "queue_max": self.queue_max,
                 "p50_ms": pct(0.5),
                 "p95_ms": pct(0.95),

@@ -29,7 +29,9 @@ from citetrail.readiness import ready
 
 HOST = "127.0.0.1"
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
-MAX_PREPARING = 16  # distinct questions searching at once (the queue bounds those that wait)
+# distinct questions searching at once (the queue bounds those that wait). Over it: 429 busy, with
+# Retry-After from the model wait, not from the search wait.
+MAX_PREPARING = 16
 MAX_FOLLOWERS = 128  # threads that wait on another caller's identical question
 READY_TTL_S = 5.0  # how long a model reachability answer is reused
 ROUTES = {

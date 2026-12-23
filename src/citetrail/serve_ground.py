@@ -75,10 +75,14 @@ class Capture:
 
     def __init__(self, backend):
         self.bundle, self.answer_given, self._backend = backend.bundle, None, backend
+        self.degraded = False  # was the search degraded when it ran (the cooldown may end later)
 
     def answer(self, *args, **kwargs) -> Answer:
         prepare = getattr(self._backend, "prepare", None)
+        retriever = getattr(self._backend, "retriever", None)
+        before = bool(retriever and retriever.degraded())
         got = prepare(*args, **kwargs) if prepare else None
+        self.degraded = before or bool(retriever and retriever.degraded())
         if isinstance(got, Answer):
             self.answer_given = got
             return got
@@ -122,15 +126,19 @@ def _refuse(handler, over=None) -> int:
     return shed(handler, over if isinstance(over, Overloaded) else adm.shed())
 
 
-def _outcome(srv, backend, k: str, answer: Answer) -> Outcome:
+def _outcome(srv, backend, k: str, answer: Answer, degraded: bool) -> Outcome:
+    """degraded: the search was degraded when it ran. It is also read now, for a search that runs
+    in the slot; either one keeps the answer out of the cache."""
     retriever = getattr(backend, "retriever", None)
-    final = answer_cache.cacheable(answer, bool(retriever and retriever.degraded()))
+    final = answer_cache.cacheable(answer, degraded or bool(retriever and retriever.degraded()))
     if final:
         srv.cache.put(k, answer)
     return Outcome(answer, final)
 
 
-def _slot_job(srv, backend, k: str, finish: Callable[[int], Answer], deadline_at: float):
+def _slot_job(
+    srv, backend, k: str, finish: Callable[[int], Answer], deadline_at: float, degraded: bool
+):
     """The part that needs a slot. It runs in a slot worker, inside a copy of the handler's
     context (the host's trace continues) and with the worker's cancel scope."""
     context = contextvars.copy_context()
@@ -154,7 +162,7 @@ def _slot_job(srv, backend, k: str, finish: Callable[[int], Answer], deadline_at
         answer = finish(left) if left > 0 else DEADLINE
         if scope and answer.failures[:1] == ["deadline"]:
             scope.lower_bound = True  # it ran out of time: its length is a minimum
-        return _outcome(srv, backend, k, answer)
+        return _outcome(srv, backend, k, answer, degraded)
 
     return run
 
@@ -168,12 +176,15 @@ def _start(handler, backend, request: dict, k: str, deadline_at: float, flight: 
         try:
             ground(capture, {**request, "deadline_ms": round((deadline_at - srv.clock()) * 1000)})
         except Deferred as call:
-            ticket = srv.admission.submit(
-                _slot_job(srv, backend, k, call.finish, deadline_at), deadline_at
-            )
+            job = _slot_job(srv, backend, k, call.finish, deadline_at, capture.degraded)
+            ticket = srv.admission.submit(job, deadline_at)
         else:
             answer = capture.answer_given
-            outcome = _outcome(srv, backend, k, answer) if answer else Outcome(DEADLINE, False)
+            outcome = (
+                _outcome(srv, backend, k, answer, capture.degraded)
+                if answer
+                else Outcome(DEADLINE, False)
+            )
             ticket = Ticket.settled("done", outcome)
     except (Overloaded, Busy, Closed) as over:
         srv.flights.fail(flight)

@@ -281,15 +281,23 @@ def test_unit_the_job_sees_the_latest_deadline_of_its_waiters(adm):
     assert t.done.wait(5) and seen == [5.0]
 
 
-def test_unit_a_job_in_the_queue_that_a_free_worker_is_about_to_take_is_no_wait(adm):
+def test_unit_a_job_in_the_queue_that_no_worker_took_yet_still_counts_as_ahead(adm):
     a = adm(slots=1, service_s=2.0)
     with a._cond:  # force the window: one queued job, nothing running, the worker not yet awake
         a._queue.clear()
+        assert a._wait_s() == 0.0  # an idle server never makes a caller wait
         a._queue.append(Ticket.settled("queued"))
-        assert a._wait_s() == 0.0  # a free slot is about to take it, so nobody waits
-        a._queue.append(Ticket.settled("queued"))
-        assert a._wait_s() == 2.0  # the second one does wait for the first
+        assert a._wait_s() == 2.0  # the free slot is spoken for: the next caller waits a run
         a._queue.clear()
+
+
+def test_unit_with_no_queue_a_second_submit_in_the_window_is_busy_and_depth_stays_0(adm):
+    a = adm(slots=1, queue_max=0, service_s=2.0)
+    with a._cond:  # the lock is re-entrant: the worker cannot take the first job in between
+        a.submit(lambda: 1, FAR)
+        with pytest.raises(Busy):
+            a.submit(lambda: 2, FAR)
+        assert a.load()["queue_depth"] == 0  # a job about to start is not a queue
 
 
 def test_unit_submit_after_close_is_closed_not_a_shed(adm):

@@ -5,6 +5,7 @@ import time
 
 from citetrail.backend import OKFBackend
 from citetrail.bundle import Bundle
+from citetrail.llm import EmbeddingUnavailable
 from load_support import QuoteModel, body
 from test_load_server import caps, in_threads, post
 
@@ -76,3 +77,35 @@ def test_unit_prepare_gives_the_same_answer_as_answer(make_bundle):
 def test_unit_agent_mode_cannot_be_split(make_bundle):
     b = OKFBackend(Bundle(make_bundle()), QuoteModel())  # agent mode
     assert b.prepare("late payment fee?", labels=frozenset({"public"})) is None
+
+
+class FailingEmbedder:
+    model = "e"
+
+    def __init__(self):
+        self.fail = False
+
+    def embed(self, texts, timeout):
+        if self.fail and len(texts) == 1:
+            raise EmbeddingUnavailable
+        return [[1.0, 0.0] for _ in texts]
+
+
+def test_int_an_answer_from_a_degraded_search_is_not_cached_when_the_cooldown_ends_in_the_run(
+    serve, make_bundle
+):
+    embedder = FailingEmbedder()
+
+    class EndsCooldown(QuoteModel):
+        def chat(self, messages, json_mode=False, **opts):
+            self.backend.retriever._retry_at = 0.0  # the 30 s cooldown ends during the run
+            return super().chat(messages, json_mode, **opts)
+
+    model = EndsCooldown()
+    model.backend = backend_for(make_bundle, model, embedder)
+    embedder.fail = True  # the query embedding fails: this search is words only, cooldown starts
+    _, _, url = serve(backend=model.backend, slots=1, cache_ttl_s=60)
+    first = post(url, body(0))
+    assert first.json()["status"] == "found" and not model.backend.retriever.degraded()
+    post(url, body(0))
+    assert model.requests == 2  # the words-only answer was not kept for answer_ttl_s

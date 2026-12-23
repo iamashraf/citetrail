@@ -201,6 +201,28 @@ def test_int_with_no_queue_a_follower_with_time_shares_the_running_call(serve):
     assert [r.status_code for r in out] == [200] * 3 and model.requests == 1
 
 
+def test_int_with_no_queue_no_call_waits_behind_a_full_run(serve):
+    model = FakeModel(delay=0.3)
+    _, _, url = serve(model, slots=1)  # queue_max 0
+    depths, stop = [], threading.Event()
+
+    def watch():
+        while not stop.is_set():
+            depths.append(caps(url).json()["load"]["queue_depth"])
+            time.sleep(0.005)
+
+    watcher = threading.Thread(target=watch)
+    watcher.start()
+    threads, out = in_threads(lambda i: post(url, body(i, deadline_ms=600_000)), 21)
+    for t in threads:
+        t.join(30)
+    stop.set()
+    watcher.join(5)
+    codes = [r.status_code for r in out]
+    assert set(codes) <= {200, 429} and codes.count(200) == model.requests >= 1
+    assert model.peak == 1 and max(depths) == 0  # nobody was queued: served at once or told busy
+
+
 # --- what a run teaches the predictor ---------------------------------------------------------
 
 
@@ -212,6 +234,7 @@ def test_int_a_model_slower_than_every_deadline_still_teaches_the_predictor(serv
         assert r.status_code == 200 and r.json()["reason"] == "deadline"
     load = caps(url).json()["load"]
     assert load["p50_ms"] is not None and load["p50_ms"] >= 700  # was null: never measured
+    assert caps(url).json()["p95_ms"] == load["p95_ms"] is not None  # the v0.3 field agrees
     held = threading.Thread(target=lambda: post(url, body(10, deadline_ms=800)))
     held.start()
     assert until(lambda: model.active == 1)

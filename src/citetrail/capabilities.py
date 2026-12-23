@@ -25,7 +25,7 @@ class BundleBackend(KnowledgeBackend, Protocol):
 
 def with_load(caps: dict, load: dict) -> dict:
     """The capabilities with the live queue numbers: a copy, the shared dict never changes."""
-    return {**caps, "load": load}
+    return {**caps, "load": load, "p95_ms": load["p95_ms"]}  # one measured value, not two
 
 
 def capabilities(backend: BundleBackend, max_concurrency: int, store: Store | None = None) -> dict:
