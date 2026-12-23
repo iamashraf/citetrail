@@ -1,13 +1,16 @@
 """Chat over Ollama (copied from ask-MeMo's llm.py, trimmed)."""
 
+import asyncio
+import concurrent.futures
 import json
 import logging
 import re
-from typing import Any, Protocol
+import threading
+from typing import Any, Protocol, cast
 
 import httpx
 
-from citetrail import telemetry
+from citetrail import cancel, telemetry
 
 Messages = list[dict[str, str]]
 log = logging.getLogger(__name__)
@@ -34,6 +37,25 @@ def keep_alive(value: object) -> KeepAlive:
     )
 
 
+class _IoLoop:
+    """One event loop in one thread for every chat call. A call is a task there, so cancelling
+    it closes its connection to Ollama; a blocking client cannot be stopped from another thread."""
+
+    def __init__(self) -> None:
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._lock = threading.Lock()
+
+    def submit(self, coro) -> concurrent.futures.Future:
+        with self._lock:
+            if self._loop is None:
+                self._loop = asyncio.new_event_loop()
+                threading.Thread(
+                    target=self._loop.run_forever, name="model-io", daemon=True
+                ).start()
+        return asyncio.run_coroutine_threadsafe(coro, self._loop)
+
+
+_io = _IoLoop()
 MAX_REPLY_TOKENS = 8192  # stops runaway JSON output that would hit TIMEOUT
 
 
@@ -88,6 +110,12 @@ class OllamaClient:
         self.num_ctx = num_ctx
         self.keep_alive = keep_alive
         self._http = httpx.Client(base_url=base_url, timeout=TIMEOUT, transport=transport)
+        # chat runs on the async client (so it can be cancelled); a test transport must serve both
+        self._async = httpx.AsyncClient(
+            base_url=base_url,
+            timeout=TIMEOUT,
+            transport=cast("httpx.AsyncBaseTransport | None", transport),
+        )
 
     def ping(self) -> None:
         """Is Ollama up? A metadata request: it loads no model and generates nothing."""
@@ -113,6 +141,20 @@ class OllamaClient:
             "options": {"num_ctx": self.num_ctx, "num_predict": MAX_REPLY_TOKENS, **opts},
         }
 
+    def _post(self, body: dict[str, Any], timeout: float) -> httpx.Response:
+        """Send the chat request. Aborting the caller's cancel scope cancels the task, which
+        closes the connection, and raises Cancelled here."""
+        scope = cancel.current()
+        if scope:
+            scope.check()
+        future = _io.submit(self._async.post("/api/chat", json=body, timeout=timeout))
+        if scope:
+            scope.on_abort(future.cancel)
+        try:
+            return future.result()
+        except concurrent.futures.CancelledError:
+            raise cancel.Cancelled from None
+
     def chat(
         self,
         messages: Messages,
@@ -127,9 +169,7 @@ class OllamaClient:
             body["tools"] = tools
         elif json_mode:
             body["format"] = "json"
-        resp = self._http.post(
-            "/api/chat", json=body, timeout=TIMEOUT if timeout is None else timeout
-        )
+        resp = self._post(body, TIMEOUT if timeout is None else timeout)
         resp.raise_for_status()
         data = resp.json()
         telemetry.record(

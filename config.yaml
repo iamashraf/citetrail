@@ -10,5 +10,18 @@ mode: retrieve_first
 retrieve_k: 4
 # retrieve_first searches by meaning with this Ollama model, and by words (BM25) if it is down.
 embed_model: nomic-embed-text
+# The model queue (serve): model_slots calls run at once. Defaults are shown; one slot is what
+# Ollama serves. answer_ttl_s keeps found answers and final "not in the documents" answers
+# (0 turns it off); identical questions in flight share one call whatever the queue.
+# queue_max 0 (default): a question that finds no free slot gets 429 busy, as in contract v0.3.
+# queue_max above 0: that many more wait, and a call that cannot finish inside its deadline gets
+# 503 overloaded at once. Turn it on only when the host handles overloaded as "defer, not a failure"
+# (cases E-56 to E-58). A v0.3 Synapse counts every 503 as a breaker failure, so a few sheds in a
+# burst can open its breaker.
+# model_slots: 1
+# queue_max: 0
+# min_service_s: 1.0
+# service_s: 2.5   # first guess of one model run, before any is measured (default: min_service_s)
+# answer_ttl_s: 300
 # "last year" is relative to this date (YYYY-MM-DD). The documents are the 2026 edition.
 today: 2026-12-03

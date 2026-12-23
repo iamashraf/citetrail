@@ -4,6 +4,7 @@ import copy
 import logging
 import threading
 import time
+from collections.abc import Callable
 from datetime import date
 from pathlib import Path
 
@@ -13,7 +14,7 @@ from citetrail import telemetry
 from citetrail.agent import Agent
 from citetrail.bundle import Bundle
 from citetrail.contract import REFUSAL, Answer, Tier
-from citetrail.embeddings import Embedder
+from citetrail.embeddings import CachedEmbedder, Embedder
 from citetrail.llm import (
     WARM_TIMEOUT,
     EmbeddingUnavailable,
@@ -25,6 +26,7 @@ from citetrail.llm import (
 from citetrail.prompts import MAX_QUESTION, MODES, TIER_LABELS
 from citetrail.reader import Reader
 from citetrail.retrieve import Retriever
+from citetrail.retrieve_first import prepare as prepare_first
 from citetrail.retrieve_first import retrieve_first
 from citetrail.support import Query, period
 
@@ -106,16 +108,50 @@ class OKFBackend:
                     deadline_ms,
                 )
                 result = self._run(query)
-            telemetry.record(
-                {
-                    "citetrail.tier": None if labels is not None else tier,
-                    "citetrail.outcome": result.status,
-                    "citetrail.failures": result.failures,
-                    "citetrail.cited": [c.passage_id for c in result.citations],
-                },
-                span,
-            )
+            self._record(result, None if labels is not None else tier, span)
             return result
+
+    @staticmethod
+    def _record(result: Answer, tier: str | None, span) -> None:
+        telemetry.record(
+            {
+                "citetrail.tier": tier,
+                "citetrail.outcome": result.status,
+                "citetrail.failures": result.failures,
+                "citetrail.cited": [c.passage_id for c in result.citations],
+            },
+            span,
+        )
+
+    def prepare(
+        self,
+        question: str,
+        *,
+        labels: frozenset[str],
+        as_of: date | None = None,
+        include_superseded: bool = False,
+        deadline_ms: int | None = None,
+    ) -> Answer | Callable[[int], Answer] | None:
+        """The same question as answer(), split: search, the query embedding and the file reads
+        run now, and the model call is returned as finish(deadline_ms) for a model slot. An Answer
+        when no model is needed. None in agent mode: its reads and chat calls alternate, so
+        it cannot be split and answer() must run whole."""
+        if self.mode != "retrieve_first":
+            return None
+        if len(question) > MAX_QUESTION:
+            return Answer("replaced", REFUSAL, failures=["input_too_long"])
+        query = self._query(question, labels, True, as_of, include_superseded, deadline_ms)
+        pending = prepare_first(Reader(self.bundle), self.retriever, self.k, query)
+        if isinstance(pending, Answer):
+            return pending
+
+        def finish(ms: int) -> Answer:
+            with telemetry.span("knowledge.answer") as span:
+                result = pending.run(self.llm, time.monotonic() + ms / 1000)
+                self._record(result, None, span)
+                return result
+
+        return finish
 
     def _query(
         self,
@@ -156,7 +192,9 @@ def load_backend(path: Path = Path("config.yaml")) -> OKFBackend:
     mode = cfg.get("mode", "agent")
     embedder = None
     if mode == "retrieve_first" and cfg.get("embed_model"):
-        embedder = OllamaEmbedder(cfg["embed_model"], cfg["base_url"], keep_alive=cfg["keep_alive"])
+        embedder = CachedEmbedder(
+            OllamaEmbedder(cfg["embed_model"], cfg["base_url"], keep_alive=cfg["keep_alive"])
+        )
     backend = OKFBackend(
         Bundle(root),
         llm,

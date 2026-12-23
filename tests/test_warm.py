@@ -131,7 +131,7 @@ class FakeServer:
 
 def serve(monkeypatch, backend):
     monkeypatch.setattr(cli, "load_backend", lambda path: backend)
-    monkeypatch.setattr(cli.webserver, "make_server", lambda *a: FakeServer())
+    monkeypatch.setattr(cli.webserver, "make_server", lambda *a, **k: FakeServer())
     return CliRunner().invoke(cli.app, ["serve", "--insecure-localhost"])
 
 
