@@ -206,6 +206,8 @@ class Store:
         if record["keep_superseded"]:
             entry["keep_superseded"] = True
         with bundle_lock(self.out, self.wait):
+            if doc_id in purge_ledger.load(self.source):  # also after a purge whose commit failed
+                raise Rejected(409, "purged")
             manifest = self._manifest()
             current = manifest.get(doc_id)
             if current and current["state"] == "withdrawn":  # a tombstone is final

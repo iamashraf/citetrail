@@ -35,7 +35,6 @@ def mark(entry: dict | None, row: dict) -> dict:
 class Purger:
     def __init__(self, store: Store):
         self.s = store
-        self._clean: set[str] = set()  # ids whose disk stores were found erased since start
 
     # -- the request ------------------------------------------------------------------------
 
@@ -125,6 +124,7 @@ class Purger:
                     m[i] = mark(m.get(i), rows[i])
 
             s._transact(dict.fromkeys(stale), manifest, edit, ledger=rows)
+        purge_ledger.heal(s.source)
 
     def finish(self) -> None:
         """Remove what a purge may have left, and flush the caches. Safe to repeat."""
@@ -142,15 +142,6 @@ class Purger:
     def _old_versions(self) -> list[Path]:
         live = self.s.out.resolve()
         return [p for p in okf.versions(self.s.out) if p.resolve() != live]
-
-    def _left(self, doc_id: str) -> dict[str, int]:
-        """counts(), but an id found clean is not searched for again: it cannot come back."""
-        if doc_id in self._clean:
-            return dict.fromkeys(STORES, 0)
-        left = self.counts(doc_id)
-        if not any(left.values()):
-            self._clean.add(doc_id)
-        return left
 
     def counts(self, doc_id: str) -> dict[str, int]:
         """How much of the id is still held, by store."""
@@ -184,7 +175,7 @@ class Purger:
 
     def receipt(self, doc_id: str, row: dict) -> dict:
         """The reply of a purge, with the store statuses as they are now."""
-        left = self._left(doc_id)
+        left = self.counts(doc_id)
         expires = date.fromisoformat(row["purged_at"][:10]) + timedelta(self.s.backup_days)
         stores = {k: "hidden" if left[k] else "erased" for k in STORES}
         stores |= {

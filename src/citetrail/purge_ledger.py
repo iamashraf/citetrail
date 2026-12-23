@@ -119,14 +119,32 @@ def save_outer(source: Path, rows: dict) -> None:
     fsync_dir(path.parent)
 
 
+def heal(source: Path) -> None:
+    """Write back to the outer file any row it lacks (it was deleted, or restored from older)."""
+    rows = load(source)
+    if rows and rows != _read(outer_path(source)):
+        save_outer(source, rows)
+
+
 def load(source: Path) -> dict[str, dict]:
     """The rows by id, from the generation and the outer file together."""
     return _read(source / LEDGER) | _read(outer_path(source))
 
 
+_parsed: dict[Path, tuple[tuple, dict]] = {}  # path -> (stat signature, rows)
+
+
 def _read(path: Path) -> dict[str, dict]:
     """One file's rows. A missing file has none. A bad file is a ValueError that says so and
-    never echoes it."""
+    never echoes it. A file that has not changed (mtime, size, inode) is not parsed again."""
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        _parsed.pop(path, None)
+        return {}
+    sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    if (hit := _parsed.get(path)) and hit[0] == sig:
+        return dict(hit[1])
     try:
         rows = json.loads(path.read_bytes())
     except FileNotFoundError:
@@ -137,4 +155,5 @@ def _read(path: Path) -> dict[str, dict]:
         isinstance(i, str) and DOC_ID.fullmatch(i) and _row(r) for i, r in rows.items()
     ):
         raise ValueError(f"{path.name} is not a purge ledger: restore it from a backup")
-    return rows
+    _parsed[path] = (sig, rows)
+    return dict(rows)

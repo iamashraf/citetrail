@@ -108,11 +108,3 @@ def test_p51_an_unknown_id_needs_the_zero_hash(tmp_path):
     )
     assert store.get("never-seen") is None
     assert store.purger.purge("never-seen", ledger.parse(purge_body(sha=ZEROS)))[1] is True
-
-
-def test_p52_a_purged_receipt_does_not_search_the_disk_twice(tmp_path, monkeypatch):
-    store = seeded(tmp_path)
-    receipt, _ = retry(store, store.get(V1)["record_sha256"])
-    assert receipt["stores"]["text"] == "erased"
-    monkeypatch.setattr(store.purger, "counts", lambda _id: pytest.fail("searched again"))
-    assert store.purger.gone(V1)["stores"]["text"] == "erased"

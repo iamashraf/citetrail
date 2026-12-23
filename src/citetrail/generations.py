@@ -46,7 +46,9 @@ def fsync_dir(path: Path) -> None:
 
 
 def write_file(path: Path, data: bytes, mode: int = 0o644) -> None:
-    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode), "wb") as handle:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "wb") as handle:
+        os.fchmod(fd, mode)  # open() keeps the mode of a file that was already there
         handle.write(data)
         handle.flush()
         os.fsync(handle.fileno())
