@@ -43,9 +43,9 @@ class Model:
 def serve(make_bundle):
     started = []
 
-    def start(model=None, token=TOKEN, cap=2, host="127.0.0.1"):
+    def start(model=None, token=TOKEN, cap=2, host="127.0.0.1", **kw):
         model = model or Model()
-        server = make_server(OKFBackend(Bundle(make_bundle()), model), token, host, 0, cap)
+        server = make_server(OKFBackend(Bundle(make_bundle()), model), token, host, 0, cap, **kw)
         threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
         started.append(server)
         return model, server, f"http://127.0.0.1:{server.server_address[1]}"
@@ -449,15 +449,20 @@ def test_int_deadline_bounds_a_slow_model(serve):
     assert r.json()["reason"] == "deadline" and time.monotonic() - start < 0.4 + 0.5
 
 
-def test_int_three_requests_with_a_cap_of_two(serve):
+def test_int_three_requests_with_two_slots_and_no_queue_get_a_429_busy(serve):
     gate = threading.Event()
-    model, _, url = serve(Model(hold=gate), cap=2)
+    model, _, url = serve(Model(hold=gate), cap=2, queue_max=0)
     results = []
-    first = [threading.Thread(target=lambda: results.append(post(url))) for _ in range(2)]
+    first = [  # distinct questions: identical ones would share one model call
+        threading.Thread(
+            target=lambda i=i: results.append(post(url, {**GOOD, "query": f"fee {i}?"}))
+        )
+        for i in range(2)
+    ]
     for t in first:
         t.start()
     assert model.entered.acquire(timeout=5) and model.entered.acquire(timeout=5)
-    third = post(url)  # both slots are held by requests parked inside the model
+    third = post(url, {**GOOD, "query": "fee 3?"})  # both slots are held inside the model
     assert third.status_code == 429 and third.headers["retry-after"] == "1"
     assert third.json() == {"error": "busy", "retry_after_ms": 1000}
     assert get(url, "/healthz", token=None).status_code == 200  # health is not capped
@@ -491,13 +496,13 @@ def test_int_a_burst_never_exceeds_the_cap_inside_the_model(serve):
                 with lock:
                     active[0] -= 1
 
-    _, _, url = serve(Counting(), cap=2)
+    _, _, url = serve(Counting(), cap=2, queue_max=0)
     codes = []
 
-    def one():
-        codes.append(post(url).status_code)
+    def one(i):
+        codes.append(post(url, {**GOOD, "query": f"fee {i}?"}).status_code)
 
-    threads = [threading.Thread(target=one) for _ in range(12)]
+    threads = [threading.Thread(target=one, args=(i,)) for i in range(12)]
     for t in threads:
         t.start()
     for t in threads:
@@ -682,7 +687,7 @@ def test_int_s3_capabilities_carry_index_version_and_supports(serve):
 
 def test_int_s1_every_error_has_an_error_string_and_retry_hints(serve):
     gate = threading.Event()
-    model, _, url = serve(Model(hold=gate), cap=1)
+    model, _, url = serve(Model(hold=gate), cap=1, queue_max=0)
     held = threading.Thread(target=lambda: post(url))
     held.start()
     assert model.entered.acquire(timeout=5)

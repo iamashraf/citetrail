@@ -23,6 +23,11 @@ class BundleBackend(KnowledgeBackend, Protocol):
         ...
 
 
+def with_load(caps: dict, load: dict) -> dict:
+    """The capabilities with the live queue numbers: a copy, the shared dict never changes."""
+    return {**caps, "load": load}
+
+
 def capabilities(backend: BundleBackend, max_concurrency: int, store: Store | None = None) -> dict:
     """supports.ingest is present and true only when a store (a write token) is configured."""
     concepts = backend.bundle.concepts.values()

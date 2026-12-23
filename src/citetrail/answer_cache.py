@@ -1,0 +1,128 @@
+"""Answers worth keeping, and one model call for identical questions in flight.
+
+The cache holds the backend Answer (not the response), so each caller still gets its own
+max_items cut. Only an answer that says something stable about the corpus is kept: found, or a
+final none. A deadline, a step limit, an outage or a degraded search is never kept. The key holds
+index_version, so every ingest swap and withdrawal starts a fresh set. Keys are hashes: no query
+text sits in a log or a dump of the key set.
+"""
+
+import hashlib
+import json
+import threading
+import time
+from collections import OrderedDict
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from citetrail.admission import Ticket
+from citetrail.contract import Answer
+from citetrail.ground import FINAL_REASONS, REASONS, normalise
+
+MAX_ENTRIES = 512
+
+
+def key(request: dict, index_version: str) -> str:
+    """Everything that changes the answer. max_items is not part of it: it cuts the response."""
+    parts = [
+        normalise(request["query"]), index_version, sorted(request["labels"]),
+        sorted(request.get("tags", [])), request.get("as_of"),
+        bool(request.get("include_superseded", False)),
+    ]  # fmt: skip
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
+
+def cacheable(answer: Answer, degraded: bool) -> bool:
+    if degraded:  # search fell back to words only: recall was lower than normal
+        return False
+    if not answer.declined:
+        return True
+    code = answer.failures[0] if answer.failures else ""
+    return REASONS.get(code, "below_gate") in FINAL_REASONS
+
+
+@dataclass(frozen=True)
+class Outcome:
+    """What a model job returns: the answer, and whether others may reuse it."""
+
+    answer: Answer
+    final: bool
+
+
+class AnswerCache:
+    def __init__(
+        self,
+        ttl_s: float,
+        max_entries: int = MAX_ENTRIES,
+        clock: Callable[[], float] = time.monotonic,
+    ):
+        self.ttl_s, self.max_entries, self.clock = ttl_s, max_entries, clock
+        self._items: OrderedDict[str, tuple[float, Answer]] = OrderedDict()
+        self._lock = threading.Lock()
+        self.hits = self.misses = 0
+
+    def get(self, k: str) -> Answer | None:
+        with self._lock:
+            item = self._items.get(k)
+            if item and item[0] > self.clock():
+                self._items.move_to_end(k)
+                self.hits += 1
+                return item[1]
+            self._items.pop(k, None)
+            self.misses += 1
+            return None
+
+    def put(self, k: str, answer: Answer) -> None:
+        if self.ttl_s <= 0:
+            return
+        with self._lock:
+            self._items[k] = (self.clock() + self.ttl_s, answer)
+            self._items.move_to_end(k)
+            while len(self._items) > self.max_entries:
+                self._items.popitem(last=False)
+
+
+class Flight:
+    """One model call that every identical in-flight question waits on."""
+
+    def __init__(self, ticket: Ticket):
+        self.ticket, self.waiters = ticket, 0
+
+    @property
+    def shareable(self) -> bool:
+        """Finished with an answer that others may take as theirs."""
+        t = self.ticket
+        return t.state == "done" and isinstance(t.result, Outcome) and t.result.final
+
+
+class Flights:
+    def __init__(self) -> None:
+        self._flights: dict[str, Flight] = {}
+        self._lock = threading.Lock()
+
+    def join(self, k: str, start: Callable[[], Ticket]) -> tuple[Flight, bool]:
+        """The flight for k and whether this caller started it. start may raise Overloaded."""
+        with self._lock:
+            flight = self._flights.get(k)
+            leader = flight is None or (flight.ticket.done.is_set() and not flight.shareable)
+            if leader:
+                flight = Flight(start())
+                self._flights[k] = flight
+            assert flight is not None
+            flight.waiters += 1
+            return flight, leader
+
+    def leave(self, k: str, flight: Flight) -> None:
+        """The last one out ends a call that is still queued or running, and drops the flight."""
+        with self._lock:
+            flight.waiters -= 1
+            if flight.waiters > 0:
+                return
+            if self._flights.get(k) is flight:
+                del self._flights[k]
+        if not flight.ticket.done.is_set():
+            flight.ticket.cancel()
+
+    def count(self) -> int:
+        with self._lock:
+            return len(self._flights)
