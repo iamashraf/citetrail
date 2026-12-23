@@ -52,7 +52,7 @@ def capabilities(backend: BundleBackend, max_concurrency: int, store: Store | No
             "max_document_bytes": store.max_bytes,
             "max_documents": store.max_documents,
             "max_ingest_body_bytes": store.max_body,
-            "document_id_pattern": DOC_ID.pattern,
+            "document_id_pattern": f"^{DOC_ID.pattern}$",  # anchored, as the contract publishes it
             "reserved_ids": sorted(RESERVED),
         }
         if store.allowed is not None:
