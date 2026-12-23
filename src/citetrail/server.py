@@ -25,6 +25,7 @@ from citetrail.capabilities import BundleBackend, capabilities, with_load
 from citetrail.errors import RETRY, UNAVAILABLE, Invalid, Unsupported
 from citetrail.ground_request import MAX_BODY_BYTES, validate
 from citetrail.ingest import Store
+from citetrail.readiness import ready
 
 HOST = "127.0.0.1"
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
@@ -56,31 +57,6 @@ class IdentityRefused(Exception):
 def san_allowed(cert: dict, allowed) -> bool:
     """True if the cert's subjectAltName holds a URI equal to an allowed value. Exact match only."""
     return any(kind == "URI" and value in allowed for kind, value in cert.get("subjectAltName", ()))
-
-
-def ready(server: _Server) -> bool:
-    """Bundle loaded and versioned, and the model (if it can be pinged) reachable.
-
-    The model answer is cached for READY_TTL_S so /readyz cannot be used to hammer it. Never
-    calls generate: ping is a metadata request. Any failure is False, with no detail.
-    """
-    try:
-        if not server.backend.bundle.index_version:
-            return False
-        ping = getattr(server.backend.llm, "ping", None)
-        if ping is None:
-            return True
-        with server.ready_lock:
-            now = server.clock()
-            if server.ready_cache is None or now - server.ready_cache[0] >= READY_TTL_S:
-                try:
-                    ping()
-                    server.ready_cache = (now, True)
-                except Exception:
-                    server.ready_cache = (now, False)
-            return server.ready_cache[1]
-    except Exception:
-        return False
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -190,7 +166,7 @@ class Handler(BaseHTTPRequestHandler):
             case "healthz":
                 return self._send(200, {"status": "ok"})
             case _:
-                if ready(self.srv):
+                if ready(self.srv, READY_TTL_S):
                     return self._send(200, {"status": "ready"})
                 return self._send(503, UNAVAILABLE, RETRY)
 

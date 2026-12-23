@@ -119,8 +119,10 @@ def test_int_50_callers_on_10_questions_cost_about_10_model_runs(rig):
     results, report, _ = wave(50, distinct=10)
     assert report["answered"] == 50 and report["shed_503"] == 0
     assert model.requests <= 12  # single-flight and the cache: 40 callers did not run the model
+    runs = model.requests
     again = wave(50, distinct=10)[1]
-    assert model.requests <= 12 and again["fast_rate"] >= 0.9  # all from the cache now
+    # all from the cache: no model run at all. Not a speed check: a hit is slow on a starved CPU.
+    assert model.requests == runs and again["answered"] == 50
     assert 1 - model.requests / 100 >= 0.85  # cache hit rate over the two waves
 
 

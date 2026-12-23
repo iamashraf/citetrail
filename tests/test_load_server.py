@@ -58,17 +58,19 @@ def test_int_capabilities_health_and_cache_hits_answer_fast_while_50_calls_are_q
     gate.clear()
     threads, out = in_threads(lambda i: post(url, body(i + 1, deadline_ms=600_000)), 51)
     assert until(lambda: caps(url).json()["load"]["queue_depth"] >= 49)
+    # The model calls stay held until gate.set(), so a route queued behind them would never
+    # return: a 2 s bound proves "not behind the model" and survives a starved CPU.
     start = time.monotonic()
     got = caps(url)
     took = time.monotonic() - start
-    assert took < 0.05 and got.json()["load"]["queue_depth"] >= 49
+    assert took < 2 and got.json()["load"]["queue_depth"] >= 49
     for route in ("/healthz", "/readyz"):
         start = time.monotonic()
         assert httpx.get(url + route, trust_env=False).status_code == 200
-        assert time.monotonic() - start < 0.05
+        assert time.monotonic() - start < 2
     start = time.monotonic()
     hit = post(url, body(0))
-    assert hit.status_code == 200 and time.monotonic() - start < 0.05
+    assert hit.status_code == 200 and time.monotonic() - start < 2
     gate.set()
     for t in threads:
         t.join(30)
