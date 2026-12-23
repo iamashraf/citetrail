@@ -64,8 +64,10 @@ Withdraw stops serving. Purge destroys. Set `CITETRAIL_PURGE_TOKEN` (it needs a 
 
 - Only a withdrawn or superseded document may go. A current edition is 409 `current_edition`.
 - One commit removes the source file, the bundle text, the old generations and bundle versions, the vectors in `bundle.embeddings.json`, and the answer and query caches. A repeat with the same `purge_request_id` finishes a purge a crash cut short.
-- The id stays as a tombstone: GET is 410, PUT is 409 `purged`, DELETE is 410. `purge-ledger.json` in the source generation records it. A bad ledger stops `serve` at start (exit 2). Back it up with `manifest.json`.
-- **Operator backups of the source or bundle are not covered by purge.** Set `backup_retention_days` in the config to the days they live. The receipt then reports `backups` as `hidden` until that date (`backups_expire_on`), and `limits.backup_retention_days` says so to the host. If you restore a backup, the ledger is replayed before the first request, and the host sends a new purge for any purged id that answers 200.
+- The id stays as a tombstone: GET is 410, PUT is 409 `purged`, DELETE is a 200 no-op (`withdrawn`, `purged: true`). `purge-ledger.json` in the source generation records it. A bad ledger stops `serve` at start (exit 2).
+- **Outer ledger.** Every row is also kept in `<source>.purge-ledger.json`, beside the `source` symlink and outside the generations (0600, append-only, synced before the commit). Restoring the whole source dir cannot lose a purge: `start()` replays the union. Back this file up separately. **Never restore it from an older backup**, and never delete it. A corrupt file stops `serve` (exit 2).
+- At most 10 000 purged ids (`limits.max_tombstones`). More is 413 `too_large`, field `documents`.
+- **Operator backups of the source or bundle are not covered by purge.** Set `backup_retention_days` in the config to the days they live. The receipt then reports `backups` as `hidden` until that date (`backups_expire_on`) and the purge answers 202 until then, because 200 means every store is erased. `limits.purge_complete_days` equals `backup_retention_days`, so the host does not alarm early. If you restore a backup, both ledgers are replayed before the first request, and the host sends a new purge for any purged id that answers 200.
 
 ## Search index and warm-up
 

@@ -1,9 +1,10 @@
 """Contract v0.4 rev 8, purge: what it removes, keeps and answers afterwards (P-1 to P-19)."""
 
+import hashlib
 import json
 from datetime import date, timedelta
 
-from citetrail import embeddings
+from citetrail import embeddings, purge_ledger
 from citetrail.ingest import Store
 from citetrail.lexical import Bm25
 from ingest_support import body, reject
@@ -139,11 +140,12 @@ def test_p9_after_a_purge_get_is_410_and_every_put_is_409_purged(held, tmp_path)
     }
 
 
-def test_p10_delete_of_a_purged_id_is_410_and_it_is_listed_withdrawn_and_purged(held):
+def test_p10_delete_of_a_purged_id_is_a_200_noop_and_it_is_listed_withdrawn_and_purged(held):
     purge(held, V1)
     for query in ("", "?reason=unrouted"):
         r = held.delete(V1, query)
-        assert r.status_code == 410 and r.json()["error"] == "purged"
+        assert r.status_code == 200 and r.json()["state"] == "withdrawn"
+        assert r.json()["purged"] is True
     listed = {d["id"]: d for d in held.call("GET", "/v1/documents").json()["documents"]}
     assert listed[V1]["state"] == "withdrawn" and listed[V1]["purged"] is True
     assert "purged" not in listed[V2]
@@ -197,6 +199,15 @@ def test_p15_an_erasure_keeps_no_text_hash_anywhere(held):
     ledger = json.loads((held.store.source / "purge-ledger.json").read_text())[V1]
     assert "record_sha256" not in ledger and ledger["reason"] == "erasure"
     assert "content_sha256" not in held.store._manifest()[V1]
+    guess = {  # the old fingerprint held the hash: a reader of the ledger could test a text with it
+        "purge_request_id": ledger["purge_request_id"], "expected_record_sha256": sha,
+        "reason": "erasure", "audit_id": "aud-2291", "approved_by": "jsmith", "id": V1,
+    }  # fmt: skip
+    assert (
+        ledger["fingerprint"]
+        != hashlib.sha256(json.dumps(guess, sort_keys=True).encode()).hexdigest()
+    )
+    assert purge(held, V1, sha="f" * 64, reason="erasure").status_code == 200  # same key: a retry
 
 
 def test_p16_a_retention_reason_keeps_the_hash_in_the_ledger_only(held):
@@ -206,16 +217,21 @@ def test_p16_a_retention_reason_keeps_the_hash_in_the_ledger_only(held):
     assert ledger["record_sha256"] == sha and "record_sha256" not in held.store._manifest()[V1]
 
 
-def test_p17_backups_are_hidden_while_the_operator_keeps_them(start):
+def test_p17_backups_are_hidden_while_the_operator_keeps_them_and_the_reply_is_202(start):
     api = start(purge_token="purge-token", backup_days=35)
     api.put(V1, rb(V1))
     api.delete(V1)
-    got = purge(api, V1, sha=api.store.get(V1)["record_sha256"]).json()
+    r = purge(api, V1, sha=api.store.get(V1)["record_sha256"])
+    got = r.json()
+    assert r.status_code == 202
     assert got["stores"]["backups"] == "hidden" and got["stores"]["text"] == "erased"
     expires = date.fromisoformat(got["purged_at"][:10]) + timedelta(days=35)
     assert got["backups_expire_on"] == expires.isoformat()
     caps = api.caps().json()
-    assert caps["limits"]["backup_retention_days"] == 35
+    assert caps["limits"]["backup_retention_days"] == 35 == caps["limits"]["purge_complete_days"]
+    row = api.store.purger.gone(V1) and purge_ledger.load(api.store.source)[V1]
+    late = {**row, "purged_at": "2020-01-01T00:00:00+00:00"}  # the backups are long gone
+    assert api.store.purger.receipt(V1, late)["stores"]["backups"] == "erased"
 
 
 def test_p18_a_failed_cleanup_is_202_and_a_retry_finishes_it(held, monkeypatch):

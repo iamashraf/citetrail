@@ -22,6 +22,7 @@ from citetrail.ingest_record import Rejected, invalid
 if TYPE_CHECKING:
     from citetrail.ingest import Store
 
+MAX_TOMBSTONES = 10_000  # each purged id stays in the ledger and manifest for good
 STORES = ("index", "text", "vectors", "derived")  # the cache and the backups are not on disk here
 
 
@@ -34,6 +35,7 @@ def mark(entry: dict | None, row: dict) -> dict:
 class Purger:
     def __init__(self, store: Store):
         self.s = store
+        self._clean: set[str] = set()  # ids whose disk stores were found erased since start
 
     # -- the request ------------------------------------------------------------------------
 
@@ -56,8 +58,13 @@ class Purger:
             ):
                 raise Rejected(409, "purge_conflict")
             if doc_id in rows:
+                if req["dry_run"]:
+                    return self.plan(doc_id, rows[doc_id]["state"], req), False
+                self.replay()  # a purge that stopped before its commit is finished now
                 self.finish()
                 return self.receipt(doc_id, rows[doc_id]), True
+            if len(rows) >= MAX_TOMBSTONES:
+                raise Rejected(413, "too_large", "documents")
             state = self._state(doc_id, req)
             if req["dry_run"]:
                 return self.plan(doc_id, state, req), False
@@ -80,6 +87,8 @@ class Purger:
         if entry is None:
             path = s.source / f"{doc_id}.md"
             if not path.exists():
+                if req["expected_record_sha256"] != "0" * 64:  # the host sends zeros for an id
+                    raise Rejected(409, "sha_mismatch", "expected_record_sha256")  # it never saw
                 return "unknown"
             meta, _ = okf.split_front_matter(path.read_bytes().decode())  # a seed document
             if not meta.get("superseded_by"):
@@ -134,6 +143,15 @@ class Purger:
         live = self.s.out.resolve()
         return [p for p in okf.versions(self.s.out) if p.resolve() != live]
 
+    def _left(self, doc_id: str) -> dict[str, int]:
+        """counts(), but an id found clean is not searched for again: it cannot come back."""
+        if doc_id in self._clean:
+            return dict.fromkeys(STORES, 0)
+        left = self.counts(doc_id)
+        if not any(left.values()):
+            self._clean.add(doc_id)
+        return left
+
     def counts(self, doc_id: str) -> dict[str, int]:
         """How much of the id is still held, by store."""
         s, name = self.s, f"{doc_id}.md"
@@ -166,10 +184,13 @@ class Purger:
 
     def receipt(self, doc_id: str, row: dict) -> dict:
         """The reply of a purge, with the store statuses as they are now."""
-        left = self.counts(doc_id)
-        stores = {k: "hidden" if left[k] else "erased" for k in STORES}
-        stores |= {"cache": "erased", "backups": "hidden" if self.s.backup_days else "erased"}
+        left = self._left(doc_id)
         expires = date.fromisoformat(row["purged_at"][:10]) + timedelta(self.s.backup_days)
+        stores = {k: "hidden" if left[k] else "erased" for k in STORES}
+        stores |= {
+            "cache": "erased",
+            "backups": "hidden" if datetime.now(UTC).date() < expires else "erased",
+        }
         return {
             "purge_id": row["purge_id"], "id": doc_id, "purge_request_id": row["purge_request_id"],
             "purged_at": row["purged_at"], "index_version": row["index_version"],

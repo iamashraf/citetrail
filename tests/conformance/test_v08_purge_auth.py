@@ -55,9 +55,8 @@ def test_p23_without_a_purge_token_the_provider_does_not_declare_purge(start):
 def test_p24_capabilities_declare_purge_and_the_backup_window(start):
     caps = start(purge_token=PURGE).caps().json()
     assert caps["supports"]["purge"] is True
-    assert (
-        caps["limits"]["purge_complete_days"] == 0 and caps["limits"]["backup_retention_days"] == 0
-    )
+    assert caps["limits"]["purge_complete_days"] == caps["limits"]["backup_retention_days"] == 0
+    assert caps["limits"]["max_tombstones"] == 10_000
 
 
 def test_p25_the_caller_must_be_in_the_ingest_identity(mtls, pki):

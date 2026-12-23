@@ -59,7 +59,7 @@ E-71 is in `test_v04_restore.py`. A seed edition whose successor is in the bundl
 
 ## Contract v0.4 rev 8: purge (P-1 to P-45)
 
-Run by `tests/conformance/test_v08_purge*.py`. Each pytest name starts with its case id. The purge token is a third secret (`CITETRAIL_PURGE_TOKEN`, needs a write token, differs from both). It turns on `supports.purge`, `limits.purge_complete_days` (0) and `limits.backup_retention_days` (the `backup_retention_days` config key, default 0).
+Run by `tests/conformance/test_v08_purge*.py`. Each pytest name starts with its case id. The purge token is a third secret (`CITETRAIL_PURGE_TOKEN`, needs a write token, differs from both). It turns on `supports.purge`, `limits.purge_complete_days` (= `backup_retention_days`), `limits.max_tombstones` (10 000) and `limits.backup_retention_days` (the `backup_retention_days` config key, default 0).
 
 | Case | Rule | Result for citetrail |
 |---|---|---|
@@ -68,11 +68,11 @@ Run by `tests/conformance/test_v08_purge*.py`. Each pytest name starts with its 
 | P-4, P-5 | A withdrawn id is purged (the index does not move: its text was already gone). An unknown id gets a text-free tombstone, so a late PUT is 409 `purged` | pass |
 | P-6 | Retry with the same `purge_request_id` and body: same receipt. Same key, other body or other id: 409 `purge_conflict`. A new key for a purged id: the same receipt | pass |
 | P-7, P-8 | `expected_record_sha256` that differs: 409 `sha_mismatch` (a withdrawn tombstone keeps the hash, an old one with none is not checked). A current edition: 409 `current_edition` | pass |
-| P-9 to P-11 | GET is 410 `purged`. PUT (any content, dry run, after restart) is 409 `purged`. DELETE is 410 `purged`. A list shows `withdrawn` and `purged: true`. A later revision of a retain record may still name it. E17 never restores it | pass |
+| P-9 to P-11 | GET is 410 `purged`. PUT (any content, dry run, after restart) is 409 `purged`. DELETE is a 200 no-op (`withdrawn`, `purged: true`). A list shows `withdrawn` and `purged: true`. A later revision of a retain record may still name it. E17 never restores it | pass |
 | P-12, P-13 | Ground never returns it. The answer cache is flushed | pass |
 | P-14 | The ledger is carried into every later generation, across PUT, DELETE and a restart | pass |
 | P-15, P-16 | `erasure` keeps no hash in the ledger or the manifest. Other reasons keep it in the ledger only | pass |
-| P-17 | With `backup_retention_days` above 0 the receipt says `backups` is `hidden` and still answers 200 | pass |
+| P-17 | With `backup_retention_days` above 0 the receipt says `backups` is `hidden` until `backups_expire_on` and answers 202 (200 means every store is erased) | pass |
 | P-18 | A store that is not erased makes the reply 202, and a retry finishes it | pass |
 | P-20 to P-22 | The write token on the purge route is 403 `forbidden`. The purge token elsewhere is 403, except GET of one document. Only POST is allowed on the route | pass |
 | P-23, P-24 | Without a purge token: no `supports.purge`, and 422 `unsupported` on the route. With it: the capabilities above | pass |
@@ -81,6 +81,7 @@ Run by `tests/conformance/test_v08_purge*.py`. Each pytest name starts with its 
 | P-29 | The audit line holds ids and hashes only: no text, no `audit_id`, no `approved_by`, no token | pass |
 | P-30 | `make_server` refuses a purge token that is empty, equal to another token, or without a write token | pass |
 | P-40 | A hard kill after stage, prepare, commit and publish leaves nothing changed or the whole purge. A retry finishes it | pass |
+| P-46 to P-52 | A restore of the whole source dir cannot lose a purge (outer ledger, 0600, synced before the commit; corrupt file stops start; a row whose commit never landed is finished at start). Tombstones are bounded (413 `too_large` `documents`). A dry run on a purged id touches nothing. An unknown id needs the zero hash (else 409 `sha_mismatch`). A clean id is not searched again | pass |
 | P-41 to P-45 | A bad ledger stops `start()` and `serve` (exit 2) without echoing it. A restored source cannot bring a purged id back. The ledger is never listed or built. A bad `backup_retention_days` stops `serve` | pass |
 
-Decisions the contract text leaves open (see `citetrail-rev8-contract-questions.md`): a withdrawn tombstone now keeps `record_sha256` so `sha_mismatch` can be checked; `index_version` is a digest of the bundle, so it does not change for a withdrawn or unknown id; DELETE of a purged id is 410; a purge with `backup_retention_days` above 0 is 200 with `backups` `hidden`; there is no tombstone bound. The purge ledger and the manifest tombstone are not text, but back up `purge-ledger.json` with `manifest.json`: without it a restored source loses the purge (the ledger in the live generation is replayed at start).
+Decisions the contract text leaves open (see `citetrail-rev8-contract-questions.md`): a withdrawn tombstone now keeps `record_sha256` so `sha_mismatch` can be checked; `index_version` is a digest of the bundle, so it does not change for a withdrawn or unknown id; the rest follow the contract after review (DELETE 200, 202 while backups are hidden, `purge_complete_days` = `backup_retention_days`, a tombstone bound). Cross-provider alignment: see open.md. The outer ledger `<source>.purge-ledger.json` is what survives a whole-source restore: back it up separately, never restore it from an older backup.

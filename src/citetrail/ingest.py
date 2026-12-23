@@ -136,10 +136,14 @@ class Store:
                 raise invalid("text") from None
             if not dry_run:
                 edit(manifest, fresh.index_version)
-                write_file(gen / "manifest.json", json.dumps(manifest, sort_keys=True).encode())
+                write_file(
+                    gen / "manifest.json", json.dumps(manifest, sort_keys=True).encode(), 0o600
+                )
                 for name, hidden in ((retain.LINKS, links), (purge_ledger.LEDGER, ledger)):
                     if hidden:  # carried into every generation: stage copies only the documents
-                        write_file(gen / name, json.dumps(hidden, sort_keys=True).encode())
+                        write_file(gen / name, json.dumps(hidden, sort_keys=True).encode(), 0o600)
+                if ledger:  # durable outside the generation BEFORE the commit: a restore of the
+                    purge_ledger.save_outer(self.source, ledger)  # source cannot lose a purge
                 fsync_dir(gen)
                 self.gens.commit(gen)
                 okf.publish(self.out, final)
@@ -281,8 +285,6 @@ class Store:
         with bundle_lock(self.out, self.wait):
             manifest = self._manifest()
             entry = manifest.get(doc_id)
-            if entry and entry.get("purged"):
-                raise Rejected(410, "purged")
             if entry and entry["state"] == "withdrawn":
                 return self._state(doc_id, entry), "noop"
 

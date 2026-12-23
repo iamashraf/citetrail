@@ -1,17 +1,23 @@
 """The purge ledger (contract v0.4 rev 8): which ids were purged, and the receipt of each.
 
 A hidden file in every generation, carried forward like seed-links.json: never listed, never
-built. It holds ids, hashes and dates, never text. start() refuses a bad file and re-applies it
-over a source or manifest restored from before a purge. An erasure row keeps no record hash.
+built. It holds ids, hashes and dates, never text. An erasure row keeps no record hash.
+
+A copy of every row also lives OUTSIDE the generations, beside the source symlink
+(<source>.purge-ledger.json, append-only, 0600, synced before the generation commit). A restore
+of the whole source dir brings back the old generation and its old ledger, but not that file.
+load() returns the union, start() refuses a bad file and re-applies it over a restored source.
 """
 
 import hashlib
 import json
+import os
 import re
 from datetime import datetime
 from pathlib import Path
 
 from citetrail.bundle import DOC_ID
+from citetrail.generations import fsync_dir, write_file
 from citetrail.ingest_record import invalid
 
 LEDGER = "purge-ledger.json"
@@ -58,8 +64,10 @@ def parse(body: object) -> dict:
 
 
 def fingerprint(doc_id: str, req: dict) -> str:
-    """What makes two requests the same: every field but dry_run. A hash of a hash, no text."""
+    """What makes two requests the same: every field but dry_run. No text hash for an erasure."""
     same = {k: req[k] for k in FIELDS} | {"id": doc_id}
+    if req["reason"] == "erasure":  # the hash of the text would let a ledger reader test a guess
+        del same["expected_record_sha256"]
     return hashlib.sha256(json.dumps(same, sort_keys=True).encode()).hexdigest()
 
 
@@ -98,11 +106,29 @@ def _row(row: object) -> bool:
     )  # fmt: skip
 
 
+def outer_path(source: Path) -> Path:
+    return source.with_name(f"{source.name}.{LEDGER}")
+
+
+def save_outer(source: Path, rows: dict) -> None:
+    """Add rows to the outer ledger: atomic, 0600, synced. Rows are never removed."""
+    path = outer_path(source)
+    tmp = path.with_name(path.name + ".tmp")  # one writer at a time: the bundle lock
+    write_file(tmp, json.dumps(_read(path) | rows, sort_keys=True).encode(), 0o600)
+    os.replace(tmp, path)
+    fsync_dir(path.parent)
+
+
 def load(source: Path) -> dict[str, dict]:
-    """The rows by id. Older generations have no file. A bad file is a ValueError that says so
-    and never echoes it."""
+    """The rows by id, from the generation and the outer file together."""
+    return _read(source / LEDGER) | _read(outer_path(source))
+
+
+def _read(path: Path) -> dict[str, dict]:
+    """One file's rows. A missing file has none. A bad file is a ValueError that says so and
+    never echoes it."""
     try:
-        rows = json.loads((source / LEDGER).read_bytes())
+        rows = json.loads(path.read_bytes())
     except FileNotFoundError:
         return {}
     except ValueError:  # truncated or not UTF-8
@@ -110,5 +136,5 @@ def load(source: Path) -> dict[str, dict]:
     if not isinstance(rows, dict) or not all(
         isinstance(i, str) and DOC_ID.fullmatch(i) and _row(r) for i, r in rows.items()
     ):
-        raise ValueError(f"{LEDGER} is not a purge ledger: restore it from a backup")
+        raise ValueError(f"{path.name} is not a purge ledger: restore it from a backup")
     return rows

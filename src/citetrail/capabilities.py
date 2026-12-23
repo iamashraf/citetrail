@@ -7,6 +7,7 @@ from citetrail.contract import KnowledgeBackend
 from citetrail.ground import MAX_ITEMS, PROVIDER, normalise
 from citetrail.ground_request import MAX_BODY_BYTES, MAX_DEADLINE_MS, MAX_QUERY_CHARS
 from citetrail.ingest import Store
+from citetrail.ingest_purge import MAX_TOMBSTONES
 from citetrail.llm import LLMClient
 
 CONTRACT = "0.4"  # additive since 0.2: a 0.2 or 0.3 host keeps working
@@ -67,5 +68,9 @@ def capabilities(
             caps["ingest_labels"] = sorted(store.allowed)
         if purge:
             caps["supports"]["purge"] = True
-            caps["limits"] |= {"purge_complete_days": 0, "backup_retention_days": store.backup_days}
+            caps["limits"] |= {
+                "purge_complete_days": store.backup_days,  # a purge is complete when backups expire
+                "backup_retention_days": store.backup_days,
+                "max_tombstones": MAX_TOMBSTONES,
+            }
     return caps

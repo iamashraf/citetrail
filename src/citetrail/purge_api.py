@@ -51,7 +51,8 @@ def _hash(value: str) -> str:
 
 
 def run(ex, store: Store, doc_id: str) -> tuple[tuple[int, dict], dict]:
-    """((status, reply), audit fields). 202 means serving has stopped and a store still moves."""
+    """((status, reply), audit fields). 202 means serving has stopped and a store (or the operator's
+    backups, until backups_expire_on) still holds it."""
     req = purge_ledger.parse(ex._read_json(MAX_BODY))
     seen = {
         "purge_request_id": req["purge_request_id"], "reason": req["reason"],
@@ -60,7 +61,7 @@ def run(ex, store: Store, doc_id: str) -> tuple[tuple[int, dict], dict]:
     reply, applied = store.purger.purge(doc_id, req)
     if not applied:
         return (200, reply | {"caches": _caches(ex.srv)}), seen | {"result": "dry_run"}
-    done = all(v == "erased" for k, v in reply["stores"].items() if k != "backups")
+    done = all(v == "erased" for v in reply["stores"].values())  # backups count: 202 until gone
     return (200 if done else 202, reply), seen | {
         "result": "purged" if done else "partial", "purge_id": reply["purge_id"],
     }  # fmt: skip
