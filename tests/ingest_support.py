@@ -82,13 +82,15 @@ def start(tmp_path):
     started = []
 
     def make(
-        *, ctx=None, verify=True, client_sans=(), write_sans=(), write_token=WRITE, today=None, **kw
-    ):
+        *, ctx=None, verify=True, client_sans=(), write_sans=(), write_token=WRITE, today=None,
+        purge_token=None, model=None, **kw
+    ):  # fmt: skip
         store = Store(tmp_path / "source", tmp_path / "bundle", **kw)
         store.start()
         server = make_server(
-            OKFBackend(store.bundle, Model(), today=today), READ, tls=ctx, client_sans=client_sans,
-            write_token=write_token, write_sans=write_sans,
+            OKFBackend(store.bundle, model or Model(), today=today), READ, tls=ctx,
+            client_sans=client_sans, write_token=write_token, write_sans=write_sans,
+            purge_token=purge_token,
             store=store if write_token else None,
         )  # fmt: skip
         threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()

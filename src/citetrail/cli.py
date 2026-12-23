@@ -102,6 +102,7 @@ def serve(
 
     CITETRAIL_WRITE_TOKEN turns on document ingest (/v1/documents). It must differ from the read
     token. The documents live in --source and the bundle is rebuilt from them at start.
+    CITETRAIL_PURGE_TOKEN (a third secret, with a write token) turns on purge.
     """
 
     def refuse(message: str) -> NoReturn:
@@ -110,6 +111,7 @@ def serve(
 
     token = os.environ.get("CITETRAIL_TOKEN") or None
     write_token = os.environ.get("CITETRAIL_WRITE_TOKEN") or None
+    purge_token = os.environ.get("CITETRAIL_PURGE_TOKEN") or None
     if write_token and write_token == token:
         refuse("CITETRAIL_WRITE_TOKEN must differ from CITETRAIL_TOKEN")
     if not write_token and (tls_ingest_san or ingest_label):
@@ -150,13 +152,16 @@ def serve(
         if write_token:
             bundle_path = config.parent / load_config(config)["bundle"]
             labels = frozenset(ingest_label) if ingest_label else None
-            store = ingest.Store(source, bundle_path, labels)
+            days = load_config(config).get("backup_retention_days", 0)
+            if type(days) is not int or days < 0:
+                raise ValueError("backup_retention_days must be a whole number, 0 or more")
+            store = ingest.Store(source, bundle_path, labels, backup_days=days)
             store.start()  # rebuild from source before the first request
         backend = load_backend(config)
         slots, limits = serve_limits(load_config(config), max_concurrency)
         server = webserver.make_server(
             backend, token, host, port, slots, context, tuple(tls_client_san or ()),
-            write_token, tuple(tls_ingest_san or ()), store, **limits,
+            write_token, tuple(tls_ingest_san or ()), store, purge_token, **limits,
         )  # fmt: skip
     except ValueError as err:
         refuse(str(err))

@@ -100,6 +100,7 @@ class Retriever:
                     self._concepts, self._embedder, shared.vectors
                 )
                 if self._number == shared.newest:
+                    shared.vectors = needed  # the vectors of a removed document do not stay
                     self._save(needed)
         except (EmbeddingUnavailable, ValueError) as err:
             if isinstance(err, ValueError):

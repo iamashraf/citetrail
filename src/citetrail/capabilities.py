@@ -28,8 +28,11 @@ def with_load(caps: dict, load: dict) -> dict:
     return {**caps, "load": load, "p95_ms": load["p95_ms"]}  # one measured value, not two
 
 
-def capabilities(backend: BundleBackend, max_concurrency: int, store: Store | None = None) -> dict:
-    """supports.ingest is present and true only when a store (a write token) is configured."""
+def capabilities(
+    backend: BundleBackend, max_concurrency: int, store: Store | None = None, purge: bool = False
+) -> dict:
+    """supports.ingest is present and true only when a store (a write token) is configured, and
+    supports.purge only when a purge token is too."""
     concepts = backend.bundle.concepts.values()
     caps: dict[str, Any] = {
         "contract": CONTRACT,
@@ -62,4 +65,7 @@ def capabilities(backend: BundleBackend, max_concurrency: int, store: Store | No
         }
         if store.allowed is not None:
             caps["ingest_labels"] = sorted(store.allowed)
+        if purge:
+            caps["supports"]["purge"] = True
+            caps["limits"] |= {"purge_complete_days": 0, "backup_retention_days": store.backup_days}
     return caps

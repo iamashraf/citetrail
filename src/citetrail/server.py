@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import cast
 
-from citetrail import documents_api, serve_ground, telemetry
+from citetrail import documents_api, purge_api, serve_ground, telemetry
 from citetrail.admission import Admission
 from citetrail.answer_cache import AnswerCache, Flights
 from citetrail.bundle import Bundle
@@ -150,7 +150,11 @@ class Handler(BaseHTTPRequestHandler):
     def _route(self) -> int:
         path, _, query = self.path.partition("?")
         if path == documents_api.PREFIX or path.startswith(documents_api.PREFIX + "/"):
-            return documents_api.serve(self, self.srv.store, self.srv.write_token, path, query)
+            return documents_api.serve(
+                self, self.srv.store, self.srv.write_token, path, query, self.srv.purge_token
+            )
+        if path.startswith("/v1/") and (t := self.srv.purge_token) and self.bearer_ok(t):
+            return self._send(403, {"error": "forbidden"})  # it opens the purge route only
         allowed = [m for m, p in ROUTES if p == path]
         if not allowed:
             return self._send(404, {"error": "not_found"})
@@ -200,6 +204,7 @@ class _Server(ThreadingHTTPServer):
     store: Store | None = None
     token: str | None = None
     write_token: str | None = None
+    purge_token: str | None = None
     max_concurrency: int = 1
     admission: Admission
     cache: AnswerCache
@@ -223,7 +228,10 @@ class _Server(ThreadingHTTPServer):
 
     def swap(self, bundle: Bundle) -> None:
         backend = self.backend.with_bundle(bundle)  # same model and settings, the new bundle
-        self._live = (backend, capabilities(backend, self.max_concurrency, self.store))
+        self._live = (
+            backend,
+            capabilities(backend, self.max_concurrency, self.store, bool(self.purge_token)),
+        )
 
     def server_close(self) -> None:
         self.admission.close()
@@ -251,6 +259,7 @@ def make_server(
     write_token: str | None = None,
     write_sans: tuple[str, ...] = (),
     store: Store | None = None,
+    purge_token: str | None = None,
     queue_max: int = 0,
     min_service_s: float = 1.0,
     service_s: float | None = None,
@@ -267,6 +276,8 @@ def make_server(
         raise ValueError("a server without a token may only listen on a loopback address")
     if write_token is not None and (store is None or write_token == token or not write_token):
         raise ValueError("ingest needs a store and a write token that differs from the read token")
+    if purge_token is not None and (write_token is None or purge_token in (token, write_token, "")):
+        raise ValueError("purge needs a write token, and a purge token that differs from both")
     if write_token is not None and tls is not None and not write_sans:
         raise ValueError("ingest over mutual TLS needs a write identity (write_sans)")
     if set(client_sans) & set(write_sans):
@@ -276,10 +287,11 @@ def make_server(
     server = _Server((host, port), Handler)
     server.tls, server.client_sans, server.write_sans = tls, tuple(client_sans), tuple(write_sans)
     server.token, server.write_token, server.max_concurrency = token, write_token, max_concurrency
-    server.store = store
-    server._live = (backend, capabilities(backend, max_concurrency, store))
+    server.store, server.purge_token = store, purge_token
+    server._live = (backend, capabilities(backend, max_concurrency, store, bool(purge_token)))
     if store is not None:
         store.on_change = server.swap  # inside the writer lock: swaps arrive in write order
+        store.on_purge = lambda: purge_api.forget(server)
     server.clock, server.ready_lock, server.ready_cache = time.monotonic, threading.Lock(), None
     server.admission = Admission(max_concurrency, queue_max, min_service_s, service_s, server.clock)
     server.cache, server.flights = AnswerCache(cache_ttl_s, clock=server.clock), Flights()

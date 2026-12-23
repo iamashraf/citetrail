@@ -72,6 +72,13 @@ class AnswerCache:
             self.misses += 1
             return None
 
+    def clear(self) -> None:
+        with self._lock:
+            self._items.clear()
+
+    def __len__(self) -> int:
+        return len(self._items)
+
     def put(self, k: str, answer: Answer) -> None:
         if self.ttl_s <= 0:
             return

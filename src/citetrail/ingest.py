@@ -21,8 +21,10 @@ import yaml
 
 from citetrail import bundle as okf
 from citetrail import ingest_retain as retain
+from citetrail import purge_ledger
 from citetrail.bundle import RESERVED, Bundle, InvalidDocument, check_id
 from citetrail.generations import Generations, bundle_lock, fsync_dir, write_file
+from citetrail.ingest_purge import Purger
 from citetrail.ingest_record import (
     BODY_SLACK,
     JSON_ESCAPE,
@@ -53,6 +55,7 @@ class Store:
         max_document_bytes: int = MAX_DOCUMENT_BYTES,
         max_documents: int = MAX_DOCUMENTS,
         wait: float = WAIT_S,
+        backup_days: int = 0,
     ):
         self.source, self.out = source, out
         self.gens = Generations(source)
@@ -60,6 +63,8 @@ class Store:
         self.max_bytes, self.max_documents, self.wait = max_document_bytes, max_documents, wait
         self.bundle: Bundle  # set by start(), before the first request
         self.on_change: Callable[[Bundle], None] | None = None  # runs inside the writer lock
+        self.on_purge: Callable[[], None] | None = None  # flushes the caches, inside the lock
+        self.backup_days, self.purger = backup_days, Purger(self)
 
     @property
     def manifest_path(self) -> Path:
@@ -111,6 +116,7 @@ class Store:
         edit: Callable[[dict, str], None],
         dry_run: bool = False,
         links: dict | None = None,
+        ledger: dict | None = None,
     ) -> None:
         """Stage, render and load-check, then commit once and publish the bundle.
 
@@ -119,6 +125,7 @@ class Store:
         """
         previous = self.source.resolve()
         links = retain.seed_links(self.source) if links is None else links
+        ledger = purge_ledger.load(self.source) if ledger is None else ledger
         gen = self.gens.stage(changes)
         final, created = None, False
         try:
@@ -130,8 +137,9 @@ class Store:
             if not dry_run:
                 edit(manifest, fresh.index_version)
                 write_file(gen / "manifest.json", json.dumps(manifest, sort_keys=True).encode())
-                if links:
-                    write_file(gen / retain.LINKS, json.dumps(links, sort_keys=True).encode())
+                for name, hidden in ((retain.LINKS, links), (purge_ledger.LEDGER, ledger)):
+                    if hidden:  # carried into every generation: stage copies only the documents
+                        write_file(gen / name, json.dumps(hidden, sort_keys=True).encode())
                 fsync_dir(gen)
                 self.gens.commit(gen)
                 okf.publish(self.out, final)
@@ -170,9 +178,11 @@ class Store:
         with bundle_lock(self.out):
             self.gens.adopt()
             retain.seed_links(self.source)  # refuse to start on a bad link file
+            self.purger.replay()  # and on a bad ledger; a restore cannot undo a purge
             okf.sweep(self.out)
             okf.build(self.source, self.out)
             self.bundle = Bundle(self.out)
+            self.purger.finish()
         return self.bundle
 
     def put(
@@ -194,8 +204,8 @@ class Store:
         with bundle_lock(self.out, self.wait):
             manifest = self._manifest()
             current = manifest.get(doc_id)
-            if current and current["state"] == "withdrawn":
-                raise Rejected(409, "withdrawn")  # a tombstone is final
+            if current and current["state"] == "withdrawn":  # a tombstone is final
+                raise Rejected(409, "purged" if current.get("purged") else "withdrawn")
             if current:
                 same = current["revision"] == record["revision"]
                 if same and current["record_sha256"] == sha:
@@ -271,6 +281,8 @@ class Store:
         with bundle_lock(self.out, self.wait):
             manifest = self._manifest()
             entry = manifest.get(doc_id)
+            if entry and entry.get("purged"):
+                raise Rejected(410, "purged")
             if entry and entry["state"] == "withdrawn":
                 return self._state(doc_id, entry), "noop"
 

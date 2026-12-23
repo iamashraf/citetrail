@@ -206,7 +206,7 @@ def _render(source: Path, out: Path) -> int:
     return len(docs)
 
 
-def _versions(out: Path) -> list[Path]:
+def versions(out: Path) -> list[Path]:
     return [
         p for p in out.parent.glob(f"{out.name}.*") if re.fullmatch(r"[0-9a-f]{64}", p.suffix[1:])
     ]
@@ -265,7 +265,7 @@ def prepare(source: Path, out: Path) -> tuple[Path, bool, int]:
 def publish(out: Path, final: Path) -> None:
     """Swap the out symlink to final, then drop the other versions."""
     _point(out, final)
-    for old in _versions(out):
+    for old in versions(out):
         if old != final:
             shutil.rmtree(old, ignore_errors=True)
 

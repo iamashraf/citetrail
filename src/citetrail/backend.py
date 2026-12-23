@@ -10,7 +10,7 @@ from pathlib import Path
 
 import yaml
 
-from citetrail import telemetry
+from citetrail import embeddings, telemetry
 from citetrail.agent import Agent
 from citetrail.bundle import Bundle
 from citetrail.contract import REFUSAL, Answer, Tier
@@ -203,7 +203,7 @@ def load_backend(path: Path = Path("config.yaml")) -> OKFBackend:
         mode,
         cfg.get("retrieve_k", 4),
         embedder,
-        root.with_name(f"{root.name}.embeddings.json"),
+        embeddings.cache_path(root),
     )
     backend.retriever.ready.wait(WARM_WAIT)  # a cold start builds the index once, then it is a file
     return backend

@@ -341,6 +341,15 @@ def test_boundary_damaged_or_foreign_file_is_rebuilt(tmp_path, damage):
     assert [c.path for c in r.search([FEE, HOURS], "penalty", 1)] == ["docs/fee.md"]
 
 
+def test_boundary_a_removed_document_drops_its_vectors_from_memory_and_the_file(tmp_path):
+    cache = tmp_path / "bundle.embeddings.json"
+    both = retriever(FEE, HOURS, fake=Fake(), cache=cache)
+    assert len(both._shared.vectors) == len(embeddings.stored(cache)) == 4
+    only = both.for_bundle(bundle_of(FEE, version="v2"))
+    assert only.ready.wait(5)
+    assert len(only._shared.vectors) == len(embeddings.stored(cache)) == 2
+
+
 def test_boundary_unwritable_cache_still_serves(tmp_path):
     cache = tmp_path / "missing-dir" / "bundle.embeddings.json"
     r = retriever(FEE, HOURS, fake=Fake(), cache=cache)

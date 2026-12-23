@@ -58,6 +58,15 @@ uv run citetrail serve --source data/source --tls-ingest-san spiffe://example.or
 
 A `PUT` with `supersedes` and `keep_superseded: true` keeps the old editions as superseded. A default request never returns one. `include_superseded` or `as_of` opens it, gated by its own labels. `capabilities.supports.supersedes_mode` is `"retain"`. Rules E1 to E21 of the v0.4 amendment apply.
 
+## Purge (contract v0.4 rev 8)
+
+Withdraw stops serving. Purge destroys. Set `CITETRAIL_PURGE_TOKEN` (it needs a write token, and must differ from it and the read token) to turn on `POST /v1/documents/{id}/purge`. That token opens this route and `GET /v1/documents/{id}` only. The write token is refused on it. Over mutual TLS the caller must be in `--tls-ingest-san`.
+
+- Only a withdrawn or superseded document may go. A current edition is 409 `current_edition`.
+- One commit removes the source file, the bundle text, the old generations and bundle versions, the vectors in `bundle.embeddings.json`, and the answer and query caches. A repeat with the same `purge_request_id` finishes a purge a crash cut short.
+- The id stays as a tombstone: GET is 410, PUT is 409 `purged`, DELETE is 410. `purge-ledger.json` in the source generation records it. A bad ledger stops `serve` at start (exit 2). Back it up with `manifest.json`.
+- **Operator backups of the source or bundle are not covered by purge.** Set `backup_retention_days` in the config to the days they live. The receipt then reports `backups` as `hidden` until that date (`backups_expire_on`), and `limits.backup_retention_days` says so to the host. If you restore a backup, the ledger is replayed before the first request, and the host sends a new purge for any purged id that answers 200.
+
 ## Search index and warm-up
 
 - Vectors live in `bundle.embeddings.json` beside the bundle, keyed by a hash of the source text. A restart reads the file. An ingest write embeds only changed sections.

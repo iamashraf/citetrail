@@ -128,6 +128,8 @@ def tombstone(entry: dict | None, now: str, version: str) -> dict:
     kept = (  # a retain record keeps what E17 needs to restore the editions it named
         {k: entry[k] for k in ("supersedes", "effective_date")} if held(entry) and entry else {}
     )
+    if entry and "record_sha256" in entry:  # a purge of this id is checked against it
+        kept["record_sha256"] = entry["record_sha256"]
     return {
         "revision": entry["revision"] if entry else 0, "state": "withdrawn",
         "withdrawn_at": now, "updated_at": now, "withdrawn_index_version": version, **kept,

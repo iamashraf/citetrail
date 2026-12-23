@@ -78,12 +78,17 @@ class Generations:
                 kept = self._name("g")
                 kept.mkdir(parents=True)
             self.commit(kept)
-        current = self.source.resolve()
-        for stray in self.source.parent.glob(f"{self.source.name}.g-*"):
-            if stray.resolve() != current:  # a write that never committed, or an old generation
-                shutil.rmtree(stray, ignore_errors=True)
+        for stray in self.others():  # a write that never committed, or an old generation
+            shutil.rmtree(stray, ignore_errors=True)
         for link in self.source.parent.glob(f"{self.source.name}.link-*"):
             link.unlink(missing_ok=True)
+
+    def others(self) -> list[Path]:
+        """The generations beside the current one."""
+        current = self.source.resolve()
+        return [
+            p for p in self.source.parent.glob(f"{self.source.name}.g-*") if p.resolve() != current
+        ]
 
     def _newest(self) -> Path | None:
         """The newest generation a crash left: one with a manifest wins, else the newest dir."""

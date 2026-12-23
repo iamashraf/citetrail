@@ -3,9 +3,10 @@
 import sys
 from datetime import datetime
 from email.message import Message
-from typing import Protocol
+from typing import Any, Protocol
 from urllib.parse import parse_qs, unquote
 
+from citetrail import purge_api
 from citetrail.bundle import DOC_ID
 from citetrail.errors import RETRY, UNAVAILABLE, Invalid
 from citetrail.ingest import Store
@@ -26,6 +27,8 @@ class Exchange(Protocol):
     def _read_json(self, limit: int) -> object: ...
     def bearer_ok(self, token: str) -> bool: ...
     def identity_ok(self) -> bool: ...
+    @property
+    def srv(self) -> Any: ...
 
 
 def audit(ex: Exchange, op: str, doc_id: str, **seen: object) -> None:
@@ -80,24 +83,42 @@ def _write(ex: Exchange, store: Store, doc_id: str, args: dict, seen: dict) -> t
     return 200, state
 
 
-def serve(ex: Exchange, store: Store | None, write_token: str | None, path: str, query: str) -> int:
-    doc_id = unquote(path.removeprefix(PREFIX + "/")) if path != PREFIX else None
+def serve(
+    ex: Exchange, store: Store | None, write_token: str | None, path: str, query: str,
+    purge_token: str | None = None,
+) -> int:  # fmt: skip
+    raw = path.removeprefix(PREFIX + "/") if path != PREFIX else None
+    purging = raw is not None and raw.endswith(purge_api.SUFFIX)  # before unquote: %2F is no route
+    doc_id = (
+        None if raw is None else unquote(raw.removesuffix(purge_api.SUFFIX) if purging else raw)
+    )
     if store is None or write_token is None or doc_id == "":  # ingest is off, or an empty id
         return ex._send(404, {"error": "not_found"})
-    allowed = ("GET",) if doc_id is None else ("GET", "PUT", "DELETE")
+    allowed = ("GET",) if doc_id is None else ("POST",) if purging else ("GET", "PUT", "DELETE")
     if ex.command not in allowed:
         return ex._send(405, {"error": "method_not_allowed"}, {"Allow": ", ".join(allowed)})
-    if not ex.bearer_ok(write_token):
+    refused = purge_api.denied(ex, write_token, purge_token, doc_id, purging)
+    if refused == 401:
         return ex._send(401, {"error": "unauthorized"}, {"WWW-Authenticate": "Bearer"})
-    if not ex.identity_ok():
+    if refused or not ex.identity_ok():
         return ex._send(403, {"error": "forbidden"})
     args = parse_qs(query)
     length = str(ex.headers.get("Content-Length", ""))
     seen = {"bytes": int(length) if length.isdigit() else 0} if doc_id else {}
+    op = "purge" if purging else ex.command.lower()
     try:
         if doc_id is None:
             return ex._send(*_listing(store, args))
+        if purging:
+            if purge_token is None:  # this provider does not declare supports.purge
+                raise Rejected(422, "unsupported")
+            before = store.bundle.index_version
+            reply, fields = purge_api.run(ex, store, doc_id)
+            audit(ex, "purge", doc_id, old=before, new=store.bundle.index_version, **seen, **fields)
+            return ex._send(*reply)
         if ex.command == "GET":
+            if (gone := store.purger.gone(doc_id)) is not None:
+                return ex._send(410, gone)
             state = store.get(doc_id)
             return ex._send(*((200, state) if state else (404, {"error": "not_found"})))
         return ex._send(*_write(ex, store, doc_id, args, seen))
@@ -112,10 +133,10 @@ def serve(ex: Exchange, store: Store | None, write_token: str | None, path: str,
             {"error": err.error, **({"field": err.field} if err.field else {})},
         )
     except OSError:  # disk full, a failed rebuild: nothing was swapped, the old bundle serves
-        audit(ex, ex.command.lower(), doc_id or "-", result="unavailable", **seen)
+        audit(ex, op, doc_id or "-", result="unavailable", **seen)
         return ex._send(503, UNAVAILABLE, RETRY)
     except Exception:  # a bug is a 500, not a "retry later" the host would repeat forever
-        audit(ex, ex.command.lower(), doc_id or "-", result="error", **seen)
+        audit(ex, op, doc_id or "-", result="error", **seen)
         raise
-    audit(ex, ex.command.lower(), doc_id or "-", result=out["error"], **seen)
+    audit(ex, op, doc_id or "-", result=out["error"], **seen)
     return ex._send(status, out, RETRY if status == 503 else None)

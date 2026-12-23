@@ -12,6 +12,7 @@ import re
 import threading
 import uuid
 from collections import OrderedDict
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Protocol
 
@@ -47,6 +48,9 @@ class CachedEmbedder:
         with self._lock:
             self._items.clear()
 
+    def __len__(self) -> int:
+        return len(self._items)
+
     def embed(self, texts: list[str], timeout: float) -> list[Vector]:
         if len(texts) != 1:
             return self._inner.embed(texts, timeout)
@@ -78,6 +82,16 @@ def chunks(concept: Concept) -> list[str]:
     sections = re.split(r"(?m)^(?=#{2,} )", concept.body)
     texts = [f"{title}\n{s[:MAX_CHUNK]}" for s in sections if s.strip()] + [head[:MAX_CHUNK]]
     return [DOC_PREFIX + t for t in texts]
+
+
+def keys(concepts: Iterable[Concept]) -> set[str]:
+    """The keys the vectors of these concepts are stored under."""
+    return {_key(t) for c in concepts for t in chunks(c)}
+
+
+def cache_path(bundle: Path) -> Path:
+    """The vector file beside a bundle."""
+    return bundle.with_name(f"{bundle.name}.embeddings.json")
 
 
 def embed_query(embedder: Embedder, query: str, timeout: float) -> Vector:
@@ -144,3 +158,27 @@ def save(path: Path, version: str, model: str, vectors: dict[str, Vector]) -> No
         os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def _file(path: Path) -> dict:
+    """The file as written, whatever model wrote it; empty when it is absent or damaged."""
+    try:
+        data = json.loads(path.read_text())
+        return data if isinstance(data["vectors"], dict) else {}
+    except OSError, ValueError, KeyError, TypeError:
+        return {}
+
+
+def stored(path: Path) -> set[str]:
+    """The keys of every vector in the file."""
+    return set(_file(path).get("vectors", {}))
+
+
+def prune(path: Path, keep: set[str]) -> None:
+    """Drop every vector whose key is not in keep: the vectors of a removed document."""
+    data = _file(path)
+    vectors = data.get("vectors", {})
+    if vectors.keys() <= keep:
+        return
+    kept = {k: v for k, v in vectors.items() if k in keep}
+    save(path, data.get("index_version", ""), data.get("model", ""), kept)

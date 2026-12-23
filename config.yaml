@@ -23,5 +23,8 @@ embed_model: nomic-embed-text
 # min_service_s: 1.0
 # service_s: 2.5   # first guess of one model run, before any is measured (default: min_service_s)
 # answer_ttl_s: 300
+# Days an operator backup of the source or bundle lives (serve with ingest). Purge reports its
+# backups as hidden for that long, and erased when 0. Purge does not touch the backups.
+# backup_retention_days: 0
 # "last year" is relative to this date (YYYY-MM-DD). The documents are the 2026 edition.
 today: 2026-12-03
