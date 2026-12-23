@@ -112,7 +112,7 @@ paths:
       parameters:
         - {name: cursor, in: query, required: false, schema: {type: string}, description: "The next value of the previous page."}
         - {name: state, in: query, required: false, schema: {enum: [pending, indexed, failed, withdrawn]}}
-        - {name: updated_since, in: query, required: false, schema: {type: string, format: date-time}, description: "A time with a zone (naive: 422 field updated_since). Only records updated at or after this time, so a tick does not page everything."}
+        - {name: updated_since, in: query, required: false, schema: {type: string, format: date-time}, description: "A time with a zone (naive: 422 field updated_since). Only records updated at or after this time, so a tick does not page everything. A provider MAY floor the filter to the precision of its own updated_at, by at most 1000 ms and never up: a provider that stamps whole seconds lists a record for a filter at its stamp + 0.5 s. A host upserts by id, uses one fixed filter per pass, and dedupes by id + state + updated_at, never by record_sha256 alone."}
       responses:
         '200': {content: {application/json: {schema: {type: object, required: [documents], properties: {documents: {type: array, items: {$ref: '#/components/schemas/DocumentState'}}, next: {type: string}}}}}}
         '401': {$ref: '#/components/responses/Error'}
