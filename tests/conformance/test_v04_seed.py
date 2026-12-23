@@ -197,3 +197,30 @@ def test_s7_a_kill_during_the_unroute_leaves_the_seed_or_the_link_never_neither(
     assert (fresh.source / LINKS).exists() is gone
     assert failure(fresh, SA, same(text="# Fees fees-sa\n\nA new fee.\n")) == SUPERSEDED
     assert current(fresh) == {"fees/fees-sb.md", "fees/fees-sc.md"}
+
+
+BAD = ["[]", "null", '{"fees-sa": ', '{"fees-sa": 1}', '{"fees-sa": null}', '"x"', b"\xff\xfe"]
+
+
+def put_bad(s, content):
+    (s.source / LINKS).write_bytes(content if isinstance(content, bytes) else content.encode())
+
+
+@pytest.mark.parametrize("content", BAD)
+def test_s7_start_refuses_a_bad_link_file_without_echoing_it(s, content):
+    s.withdraw(SA, "unrouted")
+    put_bad(s, content)
+    with pytest.raises(ValueError, match=LINKS) as err:
+        Store(s.source, s.out).start()
+    assert "fees-sb" not in str(err.value) and "CANARY" not in str(err.value)
+
+
+@pytest.mark.parametrize("content", BAD)
+def test_s7_a_delete_never_rewrites_a_bad_link_file(s, content):
+    put_bad(s, content)
+    kept = (s.source / LINKS).read_bytes()
+    gen = s.source.resolve()
+    for reason in ("unrouted", "withdrawn"):
+        with pytest.raises(ValueError, match=LINKS):
+            s.withdraw(SA, reason)
+    assert (s.source / LINKS).read_bytes() == kept and s.source.resolve() == gen

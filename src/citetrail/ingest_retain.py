@@ -95,9 +95,16 @@ def seed_links(source: Path) -> dict[str, str]:
     """The links of seeds that were unrouted while front matter superseded them. Older
     generations have no such file."""
     try:
-        return json.loads((source / LINKS).read_text())
+        links = json.loads((source / LINKS).read_bytes())
     except FileNotFoundError:
         return {}
+    except ValueError:  # truncated or not UTF-8: say so, never echo it
+        links = None
+    if not isinstance(links, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in links.items()
+    ):
+        raise ValueError(f"{LINKS} is not a map of ids to ids: restore it from a backup")
+    return links
 
 
 def links_after_delete(source: Path, doc_id: str, entry: dict | None, reason: str) -> dict:
@@ -113,6 +120,18 @@ def links_after_delete(source: Path, doc_id: str, entry: dict | None, reason: st
         if meta.get("superseded_by"):
             links[doc_id] = meta["superseded_by"]
     return links
+
+
+def tombstone(entry: dict | None, now: str, version: str) -> dict:
+    if entry and entry["state"] == "withdrawn":
+        return entry
+    kept = (  # a retain record keeps what E17 needs to restore the editions it named
+        {k: entry[k] for k in ("supersedes", "effective_date")} if held(entry) and entry else {}
+    )
+    return {
+        "revision": entry["revision"] if entry else 0, "state": "withdrawn",
+        "withdrawn_at": now, "updated_at": now, "withdrawn_index_version": version, **kept,
+    }  # fmt: skip
 
 
 def seed_entry(source: Path, doc_id: str, record: dict, sha: str) -> dict | None:
