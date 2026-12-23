@@ -105,6 +105,9 @@ class Store:
     ) -> tuple[list[dict], str | None]:
         """Ids after cursor in order, optionally one state only, or updated at or after since."""
         manifest = self._manifest()
+        # updated_at is whole seconds: floor the filter so a cursor never misses a write
+        if since is not None:
+            since = since.replace(microsecond=0)
         ids = sorted(
             i for i, e in manifest.items()
             if i > cursor
