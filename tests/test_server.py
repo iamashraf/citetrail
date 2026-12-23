@@ -691,7 +691,7 @@ def test_int_s1_every_error_has_an_error_string_and_retry_hints(serve):
     held = threading.Thread(target=lambda: post(url))
     held.start()
     assert model.entered.acquire(timeout=5)
-    busy = post(url)
+    busy = post(url, {**GOOD, "query": "another fee?"})  # the same question would share the call
     gate.set()
     held.join(10)
     assert busy.status_code == 429 and busy.headers["retry-after"] == "1"

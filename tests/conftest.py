@@ -135,9 +135,9 @@ def serve(make_bundle):
 
     started = []
 
-    def boot(model=None, slots=1, tls=None, **kw):
-        model = model or FakeModel()
-        backend = OKFBackend(Bundle(make_bundle()), model)
+    def boot(model=None, slots=1, tls=None, backend=None, **kw):
+        model = model or (backend.llm if backend else FakeModel())
+        backend = backend or OKFBackend(Bundle(make_bundle()), model)
         server = make_server(backend, TOKEN, "127.0.0.1", 0, slots, tls, **kw)
         threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
         started.append(server)

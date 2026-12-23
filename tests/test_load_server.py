@@ -1,5 +1,6 @@
 """The server in front of a slow model: cheap routes stay fast, load is shed, callers can leave."""
 
+import json
 import re
 import threading
 import time
@@ -109,7 +110,7 @@ def test_int_a_predicted_wait_past_the_deadline_is_503_overloaded_with_whole_sec
 def test_int_a_deadline_that_passes_in_the_queue_is_503_never_200_none_deadline(serve):
     gate = threading.Event()
     model = FakeModel(hold=gate)
-    _, _, url = serve(model, slots=1, min_service_s=0.01, service_s=0.01)
+    _, _, url = serve(model, slots=1, queue_max=5, min_service_s=0.01, service_s=0.01)
     held = threading.Thread(target=lambda: post(url, body(0, deadline_ms=600_000)))
     held.start()
     assert until(lambda: model.active == 1)
@@ -150,17 +151,113 @@ def test_int_a_follower_with_less_time_than_the_shared_call_is_shed_at_once(serv
     assert lead[0].status_code == 200 and model.requests == 2  # the shared call still ran
 
 
-def test_int_identical_followers_are_bounded_by_the_waiting_cap_not_only_the_queue(serve):
+def test_int_followers_of_a_shared_call_do_not_use_the_leaders_cap(serve):
     gate = threading.Event()
     model = FakeModel(hold=gate)
-    _, _, url = serve(model, slots=1, queue_max=1)  # at most 1 + 2 x 1 handler threads wait
-    threads, out = in_threads(lambda i: post(url, body(0, deadline_ms=600_000)), 10)
-    assert until(lambda: sum(r is not None for r in out) >= 7)
-    assert sorted(r.status_code for r in out if r) == [429] * 7  # refused at once
+    _, _, url = serve(model, slots=1, queue_max=4, cache_ttl_s=0)
+    threads, out = in_threads(lambda i: post(url, body(0, deadline_ms=600_000)), 100)
+    assert until(lambda: model.active == 1)
+    time.sleep(0.3)
+    gate.set()
+    for t in threads:
+        t.join(30)
+    assert [r.status_code for r in out] == [200] * 100 and model.requests == 1
+
+
+def test_int_with_no_queue_a_second_question_is_429_busy_and_a_late_follower_is_too(serve):
+    gate = threading.Event()
+    model = FakeModel(hold=gate)
+    _, _, url = serve(model, slots=1, min_service_s=1.0, service_s=2.0)  # queue_max defaults to 0
+    assert caps(url).json()["load"]["queue_max"] == 0
+    held = threading.Thread(target=lambda: post(url, body(0, deadline_ms=600_000)))
+    held.start()
+    assert until(lambda: model.active == 1)
+    other = post(url, body(1, deadline_ms=600_000))  # a leader with no slot and no queue
+    assert other.status_code == 429 and other.json()["error"] == "busy"
+    assert re.fullmatch(r"[0-9]+", other.headers["retry-after"])
+    follower = post(url, body(0, deadline_ms=1500))  # shares the run, which cannot end in time
+    assert follower.status_code == 429 and follower.json()["error"] == "busy"
+    assert caps(url).json()["load"]["shed_total"] == 0  # v0.3 hosts never see a 503 overloaded
+    gate.set()
+    held.join(10)
+
+
+def test_int_with_no_queue_a_follower_with_time_shares_the_running_call(serve):
+    gate = threading.Event()
+    model = FakeModel(hold=gate)
+    _, _, url = serve(model, slots=1)
+    first = threading.Thread(target=lambda: post(url, body(0, deadline_ms=600_000)))
+    first.start()
+    assert until(lambda: model.active == 1)
+    threads, out = in_threads(lambda i: post(url, body(0, deadline_ms=600_000)), 3)
+    time.sleep(0.2)
     gate.set()
     for t in threads:
         t.join(10)
-    assert [r.status_code for r in out].count(200) == 3 and model.requests == 1
+    first.join(10)
+    assert [r.status_code for r in out] == [200] * 3 and model.requests == 1
+
+
+# --- what a run teaches the predictor ---------------------------------------------------------
+
+
+def test_int_a_model_slower_than_every_deadline_still_teaches_the_predictor(serve):
+    model = FakeModel(delay=0.6, honour_timeout=True)  # a run is 1.2 s, the deadline 0.8 s
+    _, _, url = serve(model, slots=1, queue_max=5, min_service_s=0.05, service_s=0.1)
+    for i in range(3):
+        r = post(url, body(i, deadline_ms=800))
+        assert r.status_code == 200 and r.json()["reason"] == "deadline"
+    load = caps(url).json()["load"]
+    assert load["p50_ms"] is not None and load["p50_ms"] >= 700  # was null: never measured
+    held = threading.Thread(target=lambda: post(url, body(10, deadline_ms=800)))
+    held.start()
+    assert until(lambda: model.active == 1)
+    start = time.monotonic()
+    r = post(url, body(11, deadline_ms=300))  # the average is now past 0.3 s: refused at once
+    assert r.status_code == 503 and time.monotonic() - start < 0.2
+    held.join(10)
+
+
+def test_int_a_shared_call_runs_for_the_waiter_with_the_most_time_and_costs_one_run(serve):
+    gate = threading.Event()
+    model = FakeModel(hold=gate)
+    _, _, url = serve(model, slots=1, queue_max=5, min_service_s=0.05, service_s=0.05)
+    held = threading.Thread(target=lambda: post(url, body(0, deadline_ms=600_000)))
+    held.start()
+    assert until(lambda: model.active == 1)
+    short = threading.Thread(target=lambda: shorts.append(post(url, body(1, deadline_ms=300))))
+    shorts = []
+    short.start()
+    assert until(lambda: caps(url).json()["load"]["queue_depth"] == 1)
+    follower = []
+    long = threading.Thread(target=lambda: follower.append(post(url, body(1, deadline_ms=20_000))))
+    long.start()
+    time.sleep(0.5)  # the short caller is gone (503); the call stays queued for the long one
+    gate.set()
+    for t in (held, short, long):
+        t.join(10)
+    assert shorts[0].status_code == 503 and follower[0].json()["status"] == "found"
+    assert model.requests == 2 and caps(url).json()["load"]["shed_total"] == 1
+
+
+def test_int_a_half_closed_client_counts_as_gone(serve):
+    import socket
+
+    model = FakeModel(delay=30)
+    _, _, url = serve(model)
+    payload = json.dumps(body(0, deadline_ms=600_000)).encode()
+    head = (
+        f"POST /v1/ground HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {TOKEN}\r\n"
+        f"Content-Type: application/json\r\nContent-Length: {len(payload)}\r\n\r\n"
+    ).encode()
+    with socket.create_connection(("127.0.0.1", int(url.rsplit(":", 1)[1]))) as s:
+        s.sendall(head + payload)
+        s.shutdown(socket.SHUT_WR)  # documented: this is read as "the client left"
+        s.settimeout(5)
+        assert s.recv(1024) == b""  # no reply
+    assert until(lambda: caps(url).json()["load"]["queue_depth"] == 0 and model.active == 0)
+    model.delay = 0
+    assert post(url, body(1)).status_code == 200  # nothing was left holding the slot
 
 
 # --- cancellation -----------------------------------------------------------------------------
@@ -179,7 +276,7 @@ def test_int_a_client_that_leaves_aborts_the_running_call_and_frees_the_slot(ser
 def test_int_a_client_that_leaves_the_queue_is_dropped_and_never_runs(serve):
     gate = threading.Event()
     model = FakeModel(hold=gate)
-    _, _, url = serve(model, slots=1)
+    _, _, url = serve(model, slots=1, queue_max=5)
     held = threading.Thread(target=lambda: post(url, body(0, deadline_ms=600_000)))
     held.start()
     assert until(lambda: model.active == 1)

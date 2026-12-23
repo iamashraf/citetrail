@@ -57,7 +57,7 @@ def test_unit_serve_limits_come_from_the_config_and_the_flag_wins():
 
     assert serve_limits({}, None) == (
         1,
-        {"queue_max": 32, "min_service_s": 1.0, "cache_ttl_s": 300.0, "service_s": None},
+        {"queue_max": 0, "min_service_s": 1.0, "cache_ttl_s": 300.0, "service_s": None},
     )
     cfg = {"model_slots": 2, "queue_max": 5, "min_service_s": 0.5, "answer_ttl_s": 0}
     cfg["service_s"] = 2.5

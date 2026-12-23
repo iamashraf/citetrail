@@ -1,18 +1,24 @@
 """POST /v1/ground behind the model queue: what runs on the handler thread and what waits.
 
 Order, and why: refusals and spent deadlines answer first (no model). Then the answer cache.
-Then one flight per distinct question joins the admission queue. The handler thread only waits
-on the flight, for at most slots + 2 x queue_max requests at once; the rest are shed. The wait
-watches the client socket and the deadline, and the last waiter to leave aborts the call.
+Then one flight per distinct question. Its leader searches and reads on its own thread (retrieval
+and the query embedding take no slot), then queues only the model call. Followers wait on the
+flight and cost a thread, not a slot or a queue place. A wait watches the client socket and the
+deadline, and the last waiter to leave aborts the call.
+
+A client that closes its end after the request (TCP half-close) is a client that left: nginx and
+most servers read it that way, and it is the only signal a timed-out client sends. A caller that
+wants the reply must keep its side open until it has read it.
 """
 
 import contextvars
 import select
 import ssl
 import sys
+from collections.abc import Callable
 
 from citetrail import answer_cache, cancel, rails
-from citetrail.admission import Busy, Overloaded
+from citetrail.admission import Busy, Closed, Overloaded, Ticket
 from citetrail.answer_cache import Flight, Outcome
 from citetrail.contract import REFUSAL, Answer
 from citetrail.errors import RETRY, UNAVAILABLE
@@ -46,14 +52,42 @@ def peer_gone(sock) -> bool:
 class Replay:
     """A backend that returns an answer already computed, so ground() builds the response."""
 
-    def __init__(self, backend, answer: Answer | None = None):
+    def __init__(self, backend, answer: Answer):
         self.bundle, self.answer_given = backend.bundle, answer
-        self._backend = backend
 
     def answer(self, *args, **kwargs) -> Answer:
-        if self.answer_given is None:  # a tap: run the real backend and keep what it said
-            self.answer_given = self._backend.answer(*args, **kwargs)
         return self.answer_given
+
+
+class Deferred(Exception):
+    """Carries the model call out of ground(): what is left to run in a slot."""
+
+    def __init__(self, finish: Callable[[int], Answer]):
+        super().__init__()
+        self.finish = finish
+
+
+class Capture:
+    """A backend for ground() that stops at the model call. The search and the reads run, in the
+    handler thread and outside any slot. Then either the question is settled (answer_given) or
+    finish(deadline_ms) is the part that needs a slot (a Deferred). Agent mode cannot be split,
+    so its finish is the whole answer."""
+
+    def __init__(self, backend):
+        self.bundle, self.answer_given, self._backend = backend.bundle, None, backend
+
+    def answer(self, *args, **kwargs) -> Answer:
+        prepare = getattr(self._backend, "prepare", None)
+        got = prepare(*args, **kwargs) if prepare else None
+        if isinstance(got, Answer):
+            self.answer_given = got
+            return got
+        if got is None:  # not splittable: run the whole answer in the slot
+
+            def got(ms: int) -> Answer:
+                return self._backend.answer(*args, **{**kwargs, "deadline_ms": ms})
+
+        raise Deferred(got)
 
 
 def shed(handler, over: Overloaded) -> int:
@@ -74,8 +108,30 @@ def busy(handler, over: Busy) -> int:
     return handler._send(429, body, {"Retry-After": str(over.retry_after_s)})
 
 
-def _job(srv, backend, request: dict, k: str, deadline_at: float):
-    """The model work for one flight. It runs in a slot worker, inside a copy of the handler's
+DEADLINE = Answer("replaced", REFUSAL, failures=["deadline"])
+
+
+def _refuse(handler, over=None) -> int:
+    """The reply for a call that cannot be served now. With no queue (queue_max 0) that is the
+    v0.3 answer, 429 busy, which every host already handles; with one it is 503 overloaded."""
+    adm = handler.srv.admission
+    if isinstance(over, Closed):
+        return handler._send(503, UNAVAILABLE, RETRY)
+    if isinstance(over, Busy) or adm.queue_max == 0:
+        return busy(handler, over if isinstance(over, Busy) else adm.busy())
+    return shed(handler, over if isinstance(over, Overloaded) else adm.shed())
+
+
+def _outcome(srv, backend, k: str, answer: Answer) -> Outcome:
+    retriever = getattr(backend, "retriever", None)
+    final = answer_cache.cacheable(answer, bool(retriever and retriever.degraded()))
+    if final:
+        srv.cache.put(k, answer)
+    return Outcome(answer, final)
+
+
+def _slot_job(srv, backend, k: str, finish: Callable[[int], Answer], deadline_at: float):
+    """The part that needs a slot. It runs in a slot worker, inside a copy of the handler's
     context (the host's trace continues) and with the worker's cancel scope."""
     context = contextvars.copy_context()
 
@@ -91,38 +147,60 @@ def _job(srv, backend, request: dict, k: str, deadline_at: float):
                 cancel.deactivate(token)
 
     def model(scope: cancel.Scope | None) -> Outcome:
-        left = round((deadline_at - srv.clock()) * 1000)
-        tap = Replay(backend)
-        ground(tap, {**request, "deadline_ms": left})
-        if tap.answer_given is None:  # the time went before the model was asked
-            return Outcome(Answer("replaced", REFUSAL, failures=["deadline"]), False)
-        retriever = getattr(backend, "retriever", None)
-        degraded = bool(retriever and retriever.degraded())
-        final = answer_cache.cacheable(tap.answer_given, degraded)
-        if final:
-            srv.cache.put(k, tap.answer_given)
-        elif scope:  # a deadline, an outage or a poor search says nothing about service time
-            scope.learn = False
-        return Outcome(tap.answer_given, final)
+        if scope:
+            scope.reached = False  # support.chat sets it when the model is really called
+        end = (scope.deadline_at if scope else None) or deadline_at  # the latest waiter's
+        left = round((end - srv.clock()) * 1000)
+        answer = finish(left) if left > 0 else DEADLINE
+        if scope and answer.failures[:1] == ["deadline"]:
+            scope.lower_bound = True  # it ran out of time: its length is a minimum
+        return _outcome(srv, backend, k, answer)
 
     return run
+
+
+def _start(handler, backend, request: dict, k: str, deadline_at: float, flight: Flight):
+    """The leader: search and read now (no slot), then queue the model call, or settle the
+    question without it. None when the flight is published; else the reply to send."""
+    srv = handler.srv
+    capture = Capture(backend)
+    try:
+        try:
+            ground(capture, {**request, "deadline_ms": round((deadline_at - srv.clock()) * 1000)})
+        except Deferred as call:
+            ticket = srv.admission.submit(
+                _slot_job(srv, backend, k, call.finish, deadline_at), deadline_at
+            )
+        else:
+            answer = capture.answer_given
+            outcome = _outcome(srv, backend, k, answer) if answer else Outcome(DEADLINE, False)
+            ticket = Ticket.settled("done", outcome)
+    except (Overloaded, Busy, Closed) as over:
+        srv.flights.fail(flight)
+        return _refuse(handler, over)
+    except BaseException:
+        srv.flights.fail(flight)
+        raise
+    srv.flights.publish(flight, ticket)
+    return None
 
 
 def _wait(handler, flight: Flight, deadline_at: float, leader: bool) -> str:
     """done, gone (client left), late (cannot finish in time, or the queue ate the time) or
     running_late (the work started and ran past the deadline)."""
-    clock, ticket, adm = handler.srv.clock, flight.ticket, handler.srv.admission
-    while not ticket.done.is_set():
+    clock, adm = handler.srv.clock, handler.srv.admission
+    while not (flight.ticket and flight.ticket.done.is_set()):
         if peer_gone(handler.connection):
             return "gone"
-        if adm.late(ticket, deadline_at, leader):
+        ticket = flight.ticket
+        if ticket and adm.late(ticket, deadline_at, leader):
             return "late"
         now = clock()
-        if ticket.state == "queued" and now >= deadline_at:
+        if ticket and ticket.state == "queued" and now >= deadline_at:
             return "late"
         if now >= deadline_at + GRACE_S:
             return "running_late"
-        ticket.done.wait(POLL_S)
+        (ticket.done if ticket else flight.ready).wait(POLL_S)
     return "done"
 
 
@@ -141,36 +219,41 @@ def run(handler, request: dict) -> int:
     k = answer_cache.key(request, backend.bundle.index_version)
     if (hit := srv.cache.get(k)) is not None:
         return _reply(handler, backend, request, hit)
-    if not srv.waiting.acquire(blocking=False):  # too many handler threads already wait
-        return busy(handler, srv.admission.busy())
-    try:
-        return _lead_or_follow(handler, backend, request, k, deadline_at)
-    finally:
-        srv.waiting.release()
+    return _lead_or_follow(handler, backend, request, k, deadline_at)
 
 
 def _lead_or_follow(handler, backend, request: dict, k: str, deadline_at: float) -> int:
     srv = handler.srv
     adm = srv.admission
     for attempt in range(1, ATTEMPTS + 1):
-        job = _job(srv, backend, request, k, deadline_at)
+        flight, leader = srv.flights.join(k, deadline_at)
+        # a leader searches (bounded), then holds a queue place or a slot (bounded by the queue);
+        # a follower costs a thread only
+        threads = srv.preparing if leader else srv.followers
+        if not threads.acquire(blocking=False):
+            if leader:
+                srv.flights.fail(flight)
+            srv.flights.leave(k, flight)
+            return busy(handler, adm.busy())
         try:
-            flight, leader = srv.flights.join(
-                k, deadline_at, lambda job=job: adm.submit(job, deadline_at)
-            )
-        except Overloaded as over:
-            return shed(handler, over)
-        except Busy as over:
-            return busy(handler, over)
-        try:
+            if leader:
+                try:
+                    refused = _start(handler, backend, request, k, deadline_at, flight)
+                finally:
+                    threads.release()
+                if refused:
+                    return refused
             outcome = _wait(handler, flight, deadline_at, leader)
         finally:
+            if not leader:
+                threads.release()
             srv.flights.leave(k, flight)  # the last one out aborts a call still queued or running
         ticket = flight.ticket
+        assert ticket is not None
         if outcome == "gone":
             return CLIENT_GONE
         if outcome == "late":
-            return shed(handler, adm.shed())
+            return _refuse(handler)
         if outcome == "running_late":  # the work started and ran out of time
             return handler._send(200, ground(backend, {**request, "deadline_ms": 0}))
         left = deadline_at - srv.clock()
@@ -179,9 +262,9 @@ def _lead_or_follow(handler, backend, request: dict, k: str, deadline_at: float)
             result: Outcome = ticket.result
             if leader or result.final or not again:
                 return _reply(handler, backend, request, result.answer)
-        elif ticket.state == "expired":  # every waiter's time ran out in the queue
+        elif ticket.state == "expired":  # every waiter's time ran out, or the leader was refused
             if not again:
-                return shed(handler, adm.shed())
+                return _refuse(handler)
         else:  # failed or cancelled: the model is down or the server is closing
             return handler._send(503, UNAVAILABLE, RETRY)
     return handler._send(503, UNAVAILABLE, RETRY)  # unreachable: the last attempt always answers

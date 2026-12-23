@@ -50,7 +50,7 @@ def serve_limits(cfg: dict, slots: int | None) -> tuple[int, dict]:
     --max-concurrency wins over model_slots. A wrong value is a ValueError, never a guess."""
     slots = slots if slots is not None else cfg.get("model_slots", 1)
     limits = {
-        "queue_max": cfg.get("queue_max", 32),
+        "queue_max": cfg.get("queue_max", 0),
         "min_service_s": cfg.get("min_service_s", 1.0),
         "cache_ttl_s": cfg.get("answer_ttl_s", 300.0),
         "service_s": cfg.get("service_s"),

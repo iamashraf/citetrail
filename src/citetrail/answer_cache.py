@@ -83,16 +83,21 @@ class AnswerCache:
 
 
 class Flight:
-    """One model call that every identical in-flight question waits on."""
+    """One model call that every identical in-flight question waits on. The ticket exists once the
+    leader has searched and either queued the model call or settled the question without it."""
 
-    def __init__(self, ticket: Ticket):
-        self.ticket, self.waiters = ticket, 0
+    def __init__(self) -> None:
+        self.ticket: Ticket | None = None
+        self.ready = threading.Event()  # set when the ticket is there
+        self.waiters, self.deadline_at = 0, 0.0
 
     @property
     def shareable(self) -> bool:
         """Finished with an answer that others may take as theirs."""
         t = self.ticket
-        return t.state == "done" and isinstance(t.result, Outcome) and t.result.final
+        return (
+            t is not None and t.state == "done" and isinstance(t.result, Outcome) and t.result.final
+        )
 
 
 class Flights:
@@ -100,20 +105,33 @@ class Flights:
         self._flights: dict[str, Flight] = {}
         self._lock = threading.Lock()
 
-    def join(self, k: str, deadline_at: float, start: Callable[[], Ticket]) -> tuple[Flight, bool]:
-        """The flight for k and whether this caller started it. start may raise Overloaded or
-        Busy. A follower with more time stretches the shared deadline, so the queue keeps the job
-        for the one who can still use it."""
+    def join(self, k: str, deadline_at: float) -> tuple[Flight, bool]:
+        """The flight for k and whether this caller leads it (and so must publish or fail it).
+        A follower with more time stretches the shared deadline, so the queue keeps the job for
+        the one who can still use it."""
         with self._lock:
             flight = self._flights.get(k)
-            leader = flight is None or (flight.ticket.done.is_set() and not flight.shareable)
+            t = flight.ticket if flight else None
+            leader = flight is None or (t is not None and t.done.is_set() and not flight.shareable)
             if leader:
-                flight = Flight(start())
+                flight = Flight()
                 self._flights[k] = flight
             assert flight is not None
-            flight.ticket.deadline_at = max(flight.ticket.deadline_at, deadline_at)
+            flight.deadline_at = max(flight.deadline_at, deadline_at)
+            if flight.ticket:
+                flight.ticket.deadline_at = max(flight.ticket.deadline_at, deadline_at)
             flight.waiters += 1
             return flight, leader
+
+    def publish(self, flight: Flight, ticket: Ticket) -> None:
+        with self._lock:
+            ticket.deadline_at = max(ticket.deadline_at, flight.deadline_at)
+            flight.ticket = ticket
+        flight.ready.set()
+
+    def fail(self, flight: Flight) -> None:
+        """The leader could not start the call: followers see an expired ticket and ask again."""
+        self.publish(flight, Ticket.settled("expired"))
 
     def leave(self, k: str, flight: Flight) -> None:
         """The last one out ends a call that is still queued or running, and drops the flight."""
@@ -123,7 +141,7 @@ class Flights:
                 return
             if self._flights.get(k) is flight:
                 del self._flights[k]
-        if not flight.ticket.done.is_set():
+        if flight.ticket and not flight.ticket.done.is_set():
             flight.ticket.cancel()
 
     def count(self) -> int:

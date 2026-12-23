@@ -142,7 +142,7 @@ def test_int_the_script_prints_no_token_or_path(serve, tmp_path, capsys):
     secret = "tok-SECRET-value-123"
     token_file = tmp_path / "token-file-NAME"
     token_file.write_text(secret + "\n")
-    _, _, url = serve(FakeModel(), cache_ttl_s=60)
+    _, _, url = serve(FakeModel(), queue_max=8, cache_ttl_s=60)
     import citetrail.server  # noqa: F401  (the fixture's token differs: ask with the right one)
 
     token_file.write_text(TOKEN + "\n")

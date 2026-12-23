@@ -28,6 +28,8 @@ from citetrail.ingest import Store
 
 HOST = "127.0.0.1"
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
+MAX_PREPARING = 16  # distinct questions searching at once (the queue bounds those that wait)
+MAX_FOLLOWERS = 128  # threads that wait on another caller's identical question
 READY_TTL_S = 5.0  # how long a model reachability answer is reused
 ROUTES = {
     ("POST", "/v1/ground"): "ground",
@@ -224,7 +226,8 @@ class _Server(ThreadingHTTPServer):
     admission: Admission
     cache: AnswerCache
     flights: Flights
-    waiting: threading.BoundedSemaphore  # handler threads that wait on the model
+    preparing: threading.BoundedSemaphore  # leaders that are searching, before their model call
+    followers: threading.BoundedSemaphore  # threads that share a leader's call
     clock: Callable[[], float]
     ready_lock: threading.Lock
     ready_cache: tuple[float, bool] | None = None
@@ -270,7 +273,7 @@ def make_server(
     write_token: str | None = None,
     write_sans: tuple[str, ...] = (),
     store: Store | None = None,
-    queue_max: int = 32,
+    queue_max: int = 0,
     min_service_s: float = 1.0,
     service_s: float | None = None,
     cache_ttl_s: float = 300.0,
@@ -302,5 +305,6 @@ def make_server(
     server.clock, server.ready_lock, server.ready_cache = time.monotonic, threading.Lock(), None
     server.admission = Admission(max_concurrency, queue_max, min_service_s, service_s, server.clock)
     server.cache, server.flights = AnswerCache(cache_ttl_s, clock=server.clock), Flights()
-    server.waiting = threading.BoundedSemaphore(max_concurrency + 2 * queue_max)
+    server.preparing = threading.BoundedSemaphore(MAX_PREPARING)
+    server.followers = threading.BoundedSemaphore(MAX_FOLLOWERS)
     return server
