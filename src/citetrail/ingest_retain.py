@@ -6,10 +6,21 @@ effective_date, so the history it named survives its withdrawal (E17).
 """
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 from citetrail import bundle as okf
 from citetrail.ingest_record import Rejected, invalid, source_text
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def stamp(manifest: dict) -> str:
+    """updated_at for a write under the commit lock: never before any stamp the manifest holds."""
+    latest = max((e["updated_at"] for e in manifest.values() if "updated_at" in e), default="")
+    return max(_now().isoformat(timespec="seconds"), latest)  # same UTC format: strings sort
 
 
 def live(entry: dict | None) -> bool:

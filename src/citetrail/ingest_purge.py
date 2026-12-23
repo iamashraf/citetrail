@@ -67,7 +67,7 @@ class Purger:
             state = self._state(doc_id, req)
             if req["dry_run"]:
                 return self.plan(doc_id, state, req), False
-            when = datetime.now(UTC).isoformat(timespec="seconds")
+            when = ingest_retain.stamp(s._manifest())
             row = purge_ledger.new_row(rows, doc_id, req, state, when)
 
             def edit(m: dict, version: str) -> None:

@@ -14,7 +14,7 @@ document is applied and the old ones are tombstoned in one commit, under one ind
 import json
 import shutil
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 
 import yaml
@@ -40,10 +40,6 @@ from citetrail.ingest_record import (
 WAIT_S = 10.0  # how long a write waits for the lock before 503 busy
 PAGE = 100
 REASONS = ("withdrawn", "unrouted")
-
-
-def _stamp() -> str:
-    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 class Store:
@@ -243,7 +239,7 @@ class Store:
                 raise Rejected(413, "too_large", "documents")
 
             def edit(m: dict, version: str) -> None:
-                now = _stamp()
+                now = retain.stamp(m)
                 for each in old:
                     m[each] = retain.tombstone(m.get(each), now, version)
                 for each, (by, until) in relinks.items():
@@ -294,7 +290,7 @@ class Store:
                 if reason == "unrouted":
                     m.pop(doc_id, None)
                 else:
-                    m[doc_id] = retain.tombstone(entry, _stamp(), version)
+                    m[doc_id] = retain.tombstone(entry, retain.stamp(m), version)
 
             gone = (self.source / f"{doc_id}.md").exists()  # removing a file cannot break a build
             links = retain.links_after_delete(self.source, doc_id, entry, reason)

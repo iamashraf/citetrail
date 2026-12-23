@@ -52,6 +52,9 @@ uv run citetrail serve --source data/source --tls-ingest-san spiffe://example.or
 - Documents live in `--source` (default `data/source`, not in git). The bundle rebuilds from them at start and after each write. Back up `seed-links.json` together with `manifest.json`: it keeps an unrouted seed from coming back current.
 - Over mutual TLS, `--tls-ingest-san` (repeatable) is required. It names who may write. An identity may not be in both `--tls-client-san` and `--tls-ingest-san`.
 - `--ingest-label` (repeatable) limits the labels a document may carry.
+- `updated_since` is floored to the second, never up, so a list may hold records up to 1000 ms older than the filter. `updated_at` never goes back, even if the clock does.
+- A host upserts list results by id and uses one fixed filter value for a whole pass.
+- A host dedupes by id + state + updated_at, never by `record_sha256` alone: a state change can keep the hash.
 - Rules I1 to I8: `tests/conformance/CASES.md`. Contract: `tests/contract-v0.3.openapi.yaml`.
 
 ## Retained editions (contract v0.4)
