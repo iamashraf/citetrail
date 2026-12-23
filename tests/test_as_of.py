@@ -85,6 +85,38 @@ def test_edge_top_1_for_a_2024_question_shows_the_current_edition(make_bundle, a
 
 
 def test_edge_editions_not_in_force_do_not_use_up_top_k(make_bundle):
+    # on 2025-06-01 the current edition is not yet effective and 2024 is already replaced
     llm = Scripted(DECLINE)
-    backend(make_bundle, llm, k=1).answer("late payment fee", labels=ALL, as_of=date(2026, 6, 1))
-    assert re.findall(r"File /docs/([\w-]+)\.md", " ".join(llm.shown)) == ["fees-cards"]
+    backend(make_bundle, llm, k=1).answer("late payment fee", labels=ALL, as_of=date(2025, 6, 1))
+    assert re.findall(r"File /docs/([\w-]+)\.md", " ".join(llm.shown)) == ["fees-cards-2025"]
+
+
+def test_edge_as_of_2025_01_01_is_the_boundary_between_2024_and_2025(make_bundle):
+    _, read, _ = open_old(make_bundle, "docs/fees-cards-2024.md", date(2025, 1, 1))
+    assert read == ["docs/fees-cards-2025.md"]
+    llm = Scripted(DECLINE)
+    backend(make_bundle, llm).answer("late payment fee", labels=ALL, as_of=date(2025, 1, 1))
+    assert set(re.findall(r"File /docs/([\w-]+)\.md", " ".join(llm.shown))) == {"fees-cards-2025"}
+
+
+HIDDEN_CURRENT = {
+    "fees-cards": (
+        'x-synapse-audience: verified\nx-synapse-effective_date: "2026-01-01"',
+        "# Card fees\n\nThe late payment fee is £12.\n",
+    )
+}
+
+
+@pytest.mark.parametrize("as_of", [date(2025, 12, 1), date(2026, 6, 1)])
+def test_edge_a_hidden_successor_date_cannot_be_probed(make_bundle, as_of):
+    text, read, trace = open_old(make_bundle, "docs/fees-cards-2025.md", as_of, HIDDEN_CURRENT)
+    assert read == [] and "refused superseded" in trace[-1] and "2026-01-01" not in text
+
+
+@pytest.mark.parametrize("as_of", [date(2025, 12, 1), date(2026, 6, 1)])
+def test_edge_label_gated_current_edition_shows_nothing_through_retrieve_first(make_bundle, as_of):
+    llm = Scripted(DECLINE)
+    r = backend(make_bundle, llm, HIDDEN_CURRENT).answer(
+        "late payment fee", labels=ALL, as_of=as_of
+    )
+    assert r.declined and llm.opts == [] and "£12" not in " ".join(llm.shown)
