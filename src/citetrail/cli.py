@@ -53,6 +53,7 @@ def serve_limits(cfg: dict, slots: int | None) -> tuple[int, dict]:
         "queue_max": cfg.get("queue_max", 32),
         "min_service_s": cfg.get("min_service_s", 1.0),
         "cache_ttl_s": cfg.get("answer_ttl_s", 300.0),
+        "service_s": cfg.get("service_s"),
     }
     whole = lambda v, low: type(v) is int and v >= low  # noqa: E731
     number = lambda v, low: type(v) in (int, float) and v >= low  # noqa: E731
@@ -62,6 +63,8 @@ def serve_limits(cfg: dict, slots: int | None) -> tuple[int, dict]:
         raise ValueError("queue_max must be a whole number, 0 or more")
     if not number(limits["min_service_s"], 0.001):
         raise ValueError("min_service_s must be a number of seconds above 0")
+    if limits["service_s"] is not None and not number(limits["service_s"], 0.001):
+        raise ValueError("service_s must be a number of seconds above 0")
     if not number(limits["cache_ttl_s"], 0):
         raise ValueError("answer_ttl_s must be a number of seconds, 0 or more (0 turns it off)")
     return slots, limits

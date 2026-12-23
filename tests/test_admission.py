@@ -140,19 +140,41 @@ def test_unit_a_cancelled_queued_job_is_dropped_and_never_runs(adm):
     assert follow.done.wait(5) and ran == []
 
 
-def test_unit_a_queued_job_that_can_no_longer_finish_in_time_is_refused_early(adm):
+def test_unit_late_says_when_a_place_in_line_cannot_finish_by_a_callers_own_deadline(adm):
     clock = Clock()
     a = adm(slots=1, queue_max=50, min_service_s=1.0, service_s=1.0, clock=clock)
     gate, started = threading.Event(), threading.Semaphore(0)
     a.submit(held(gate, started), clock.now + 100)
     started.acquire(timeout=5)
-    ok = a.submit(lambda: 1, clock.now + 3.0)  # 1 s wait + 1 s minimum: fits
-    assert not a.recheck(ok) and ok.state == "queued"
-    a._ewma = 2.5  # the model turned out slower than the guess: 2.5 s wait + 1 s > 3 s
-    assert a.recheck(ok) and ok.state == "expired" and ok.done.is_set()
-    assert a.load()["queue_depth"] == 0 and a.load()["shed_total"] == 1
-    assert not a.recheck(ok)  # once only
+    ticket = a.submit(lambda: 1, clock.now + 100)
+    assert not a.late(ticket, clock.now + 3.0, leader=True)  # 1 s wait + 1 s minimum fits
+    assert a.late(ticket, clock.now + 1.5, leader=False)  # a follower with less time does not
+    a._ewma = 2.5  # the model is slower than the guess: 2.5 s wait + 1 s
+    assert a.late(ticket, clock.now + 3.0, leader=True)
+    assert ticket.state == "queued" and a.load()["queue_depth"] == 1  # a check changes nothing
     gate.set()
+
+
+def test_unit_late_for_a_running_job_applies_to_followers_only(adm):
+    clock = Clock()
+    a = adm(slots=1, min_service_s=1.0, service_s=2.0, clock=clock)
+    gate, started = threading.Event(), threading.Semaphore(0)
+    running = a.submit(held(gate, started), clock.now + 100)
+    started.acquire(timeout=5)
+    clock.now += 0.5  # about 1.5 s of an average run is left
+    assert a.late(running, clock.now + 1.0, leader=False)
+    assert not a.late(running, clock.now + 2.0, leader=False)
+    assert not a.late(running, clock.now + 0.1, leader=True)  # its own caller keeps waiting
+    clock.now += 5  # slower than average: it ends any moment
+    assert not a.late(running, clock.now + 0.1, leader=False)
+    gate.set()
+
+
+def test_unit_shed_total_counts_only_what_a_caller_reports(adm):
+    a = adm(slots=1, min_service_s=1.0, service_s=0.001, clock=Clock())
+    assert a.load()["shed_total"] == 0
+    a.count_shed()
+    assert a.load()["shed_total"] == 1
 
 
 def test_unit_a_job_whose_time_is_left_below_the_minimum_at_dequeue_expires(adm):
@@ -165,7 +187,6 @@ def test_unit_a_job_whose_time_is_left_below_the_minimum_at_dequeue_expires(adm)
     clock.now += 4.5  # 0.5 s left, under the minimum service time
     gate.set()
     assert late.done.wait(5) and late.state == "expired" and ran == []
-    assert a.load()["shed_total"] == 1
 
 
 def test_unit_aborting_a_running_job_calls_its_callback_and_frees_the_slot(adm):

@@ -142,6 +142,8 @@ class Retriever:
             self._retry_at = self._clock() + COOLDOWN
         except ValueError:  # the model now answers with another size than the index holds
             self._shared.vectors.clear()
+            if clear := getattr(self._embedder, "clear", None):
+                clear()  # kept query vectors have the old size too
             self._dense, self._retry_at = None, self._clock()
         return None
 

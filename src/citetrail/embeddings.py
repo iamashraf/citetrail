@@ -43,6 +43,10 @@ class CachedEmbedder:
         self._items: OrderedDict[str, Vector] = OrderedDict()
         self._lock = threading.Lock()
 
+    def clear(self) -> None:
+        with self._lock:
+            self._items.clear()
+
     def embed(self, texts: list[str], timeout: float) -> list[Vector]:
         if len(texts) != 1:
             return self._inner.embed(texts, timeout)

@@ -40,6 +40,7 @@ class Ticket:
     def __init__(self, fn: Callable[[], Any], deadline_at: float, waited: bool):
         self.fn, self.deadline_at, self.waited = fn, deadline_at, waited
         self.state = "queued"
+        self.started_at = 0.0
         self.result: Any = None
         self.error: BaseException | None = None
         self.done = threading.Event()
@@ -130,13 +131,17 @@ class Admission:
             return Busy(self._retry(self._wait_s()))
 
     def shed(self) -> Overloaded:
-        """Count one refusal and build the error. For a caller that gives up on a queued job."""
+        """The error for a caller that gives up on a queued job. Not counted until it is sent."""
         with self._cond:
             return self._shed_locked(self._wait_s())
 
     def _shed_locked(self, wait_s: float) -> Overloaded:
-        self._shed += 1
         return Overloaded(self._retry(wait_s), wait_s, len(self._queue))
+
+    def count_shed(self) -> None:
+        """One 503 overloaded reply was sent. This is the only place shed_total grows."""
+        with self._cond:
+            self._shed += 1
 
     def submit(self, fn: Callable[[], Any], deadline_at: float) -> Ticket:
         """Queue fn, or raise Overloaded. deadline_at is on this admission's clock."""
@@ -154,22 +159,21 @@ class Admission:
             self._cond.notify()
             return ticket
 
-    def recheck(self, ticket: Ticket) -> bool:
-        """A queued job whose place in line now predicts a finish past its deadline (the average
-        service time grew, or it was admitted on a cold guess) is refused at once, not when its
-        time is gone: the host keeps time to ask someone else. True when it was refused."""
+    def late(self, ticket: Ticket, deadline_at: float, leader: bool) -> bool:
+        """Is this ticket predicted to finish after deadline_at? No side effect: the caller leaves
+        and answers 503 overloaded while it still has time to ask someone else. A queued job is
+        late when its place in line plus the minimum service time passes the deadline. A running
+        job is late for a follower (it joined work that is already going) when the rest of an
+        average run passes it; its own caller keeps waiting, the work has started."""
         with self._cond:
-            if ticket.state != "queued":
-                return False
-            ahead = self._queue.index(ticket)  # the jobs in front, then the running ones
-            occupied = self._busy + ahead
-            wait = max(0, occupied - self.slots + 1) / self.slots * self._ewma
-            if wait <= 0 or wait + self.min_service_s <= ticket.deadline_at - self.clock():
-                return False
-            self._queue.remove(ticket)
-            self._shed += 1
-            self._finish(ticket, "expired")
-            return True
+            left = deadline_at - self.clock()
+            if ticket.state == "queued":
+                occupied = self._busy + self._queue.index(ticket)
+                wait = max(0, occupied - self.slots + 1) / self.slots * self._ewma
+                return wait > 0 and wait + self.min_service_s > left
+            if ticket.state == "running" and not leader:
+                return max(0.0, self._ewma - (self.clock() - ticket.started_at)) > left
+            return False
 
     def cancel(self, ticket: Ticket) -> None:
         with self._cond:
@@ -208,10 +212,10 @@ class Admission:
                     # a job that queued and now has less than the minimum service time left would
                     # only run out of time inside the model: refuse it as load, not as a deadline
                     if ticket.waited and ticket.deadline_at - self.clock() < self.min_service_s:
-                        self._shed += 1
                         self._finish(ticket, "expired")
                         continue
                     ticket.state = "running"
+                    ticket.started_at = self.clock()
                     self._busy += 1
                     self._running.add(ticket)
                     return ticket

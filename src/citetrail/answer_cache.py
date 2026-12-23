@@ -100,8 +100,10 @@ class Flights:
         self._flights: dict[str, Flight] = {}
         self._lock = threading.Lock()
 
-    def join(self, k: str, start: Callable[[], Ticket]) -> tuple[Flight, bool]:
-        """The flight for k and whether this caller started it. start may raise Overloaded."""
+    def join(self, k: str, deadline_at: float, start: Callable[[], Ticket]) -> tuple[Flight, bool]:
+        """The flight for k and whether this caller started it. start may raise Overloaded or
+        Busy. A follower with more time stretches the shared deadline, so the queue keeps the job
+        for the one who can still use it."""
         with self._lock:
             flight = self._flights.get(k)
             leader = flight is None or (flight.ticket.done.is_set() and not flight.shareable)
@@ -109,6 +111,7 @@ class Flights:
                 flight = Flight(start())
                 self._flights[k] = flight
             assert flight is not None
+            flight.ticket.deadline_at = max(flight.ticket.deadline_at, deadline_at)
             flight.waiters += 1
             return flight, leader
 

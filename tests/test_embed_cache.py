@@ -36,3 +36,6 @@ def test_unit_a_query_vector_is_kept_a_batch_and_a_failure_are_not():
     n = len(inner.calls)
     emb.embed(["abc"], 1)
     assert len(inner.calls) == n + 1 and emb.model == "m"
+    emb.clear()
+    emb.embed(["abc"], 1)
+    assert len(inner.calls) == n + 2

@@ -7,6 +7,7 @@ cost one model run.
 """
 
 import importlib.util
+import json
 import threading
 import time
 from pathlib import Path
@@ -46,6 +47,48 @@ def rig(serve):
         return model, wave
 
     return start
+
+
+@pytest.fixture
+def real_ratio(serve):
+    """Production is 2.5 s of service against a 5 s deadline. This is that, scaled by 1/10."""
+
+    def start():
+        model, server, url = serve(
+            FakeModel(delay=0.125), queue_max=64, min_service_s=0.1, service_s=0.25, cache_ttl_s=0
+        )
+        http = httpx.Client(
+            base_url=url, headers={"Authorization": f"Bearer {TOKEN}"}, trust_env=False, timeout=10
+        )
+        send = loadtest.sender(http, ["public"], 500)
+
+        def wave(callers):
+            before = loadtest.load_of(http)
+            begin = time.perf_counter()
+            results = loadtest.run_wave(send, callers, lambda i: f"late fee for plan {i}?")
+            wall = time.perf_counter() - begin
+            report = loadtest.summarise(results, wall, before, loadtest.load_of(http))
+            report["slot_utilisation_measured"] = round(model.busy_s / wall, 2)
+            print("real-ratio wave", json.dumps(report))
+            return report
+
+        return model, wave
+
+    return start
+
+
+@pytest.mark.parametrize("callers", [10, 20, 50])
+def test_int_at_the_real_ratio_most_callers_are_shed_early_and_none_get_a_late_none(
+    real_ratio, callers
+):
+    model, wave = real_ratio()
+    report = wave(callers)
+    assert report["answered"] + report["shed_503"] == callers and report["answered"] >= 1
+    assert report["none_deadline"] == 0 and report["busy_429"] == 0 and report["failed"] == 0
+    assert report["shed_503"] >= callers - 4  # about two fit in 5 s of a 2.5 s model
+    assert report["shed_p95_ms"] < 250  # refused with time left
+    assert report["all_p99_ms"] < 500 + 150  # and nobody waits past the deadline
+    assert model.peak == 1 and report["server_shed_total"] == report["shed_503"]
 
 
 def test_int_10_callers_are_all_answered_inside_the_deadline(rig):

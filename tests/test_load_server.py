@@ -129,6 +129,40 @@ def test_int_an_idle_server_answers_a_short_deadline_with_none_deadline_not_a_sh
     assert caps(url).json()["load"]["shed_total"] == 0 and until(lambda: model.aborted.is_set())
 
 
+def test_int_a_follower_with_less_time_than_the_shared_call_is_shed_at_once(serve):
+    gate = threading.Event()
+    model = FakeModel(hold=gate)
+    _, _, url = serve(model, slots=1, queue_max=10, min_service_s=1.0, service_s=2.0)
+    held = threading.Thread(target=lambda: post(url, body(0, deadline_ms=600_000)))
+    held.start()
+    assert until(lambda: model.active == 1)
+    leader = threading.Thread(target=lambda: lead.append(post(url, body(1, deadline_ms=600_000))))
+    lead = []
+    leader.start()
+    assert until(lambda: caps(url).json()["load"]["queue_depth"] == 1)
+    start = time.monotonic()
+    r = post(url, body(1, deadline_ms=1500))  # same question, a 2 s wait + 1 s does not fit
+    assert r.status_code == 503 and r.json()["error"] == "overloaded"
+    assert time.monotonic() - start < 0.3 and caps(url).json()["load"]["shed_total"] == 1
+    gate.set()
+    held.join(10)
+    leader.join(10)
+    assert lead[0].status_code == 200 and model.requests == 2  # the shared call still ran
+
+
+def test_int_identical_followers_are_bounded_by_the_waiting_cap_not_only_the_queue(serve):
+    gate = threading.Event()
+    model = FakeModel(hold=gate)
+    _, _, url = serve(model, slots=1, queue_max=1)  # at most 1 + 2 x 1 handler threads wait
+    threads, out = in_threads(lambda i: post(url, body(0, deadline_ms=600_000)), 10)
+    assert until(lambda: sum(r is not None for r in out) >= 7)
+    assert sorted(r.status_code for r in out if r) == [429] * 7  # refused at once
+    gate.set()
+    for t in threads:
+        t.join(10)
+    assert [r.status_code for r in out].count(200) == 3 and model.requests == 1
+
+
 # --- cancellation -----------------------------------------------------------------------------
 
 

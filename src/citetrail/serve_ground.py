@@ -19,7 +19,7 @@ from citetrail.errors import RETRY, UNAVAILABLE
 from citetrail.ground import ground
 
 POLL_S = 0.05  # how often a waiting handler looks at the client and the clock
-GRACE_S = 0.5  # a running call may pass its deadline by this much before it is aborted
+GRACE_S = 0.05  # a running call may pass its deadline by this much before it is aborted
 ATTEMPTS = 3  # a follower may take the model again this often when the shared answer was a miss
 CLIENT_GONE = 499  # logged only: nothing is written to a closed socket
 
@@ -57,7 +57,9 @@ class Replay:
 
 
 def shed(handler, over: Overloaded) -> int:
-    """503 overloaded with Retry-After in whole seconds. The line has counts, never the query."""
+    """503 overloaded with Retry-After in whole seconds. The line has counts, never the query.
+    shed_total counts here and nowhere else, so it is the number of these replies."""
+    handler.srv.admission.count_shed()
     print(
         f"shed queue_depth={over.depth} predicted_wait_ms={round(over.wait_s * 1000)}",
         file=sys.stderr,
@@ -106,19 +108,21 @@ def _job(srv, backend, request: dict, k: str, deadline_at: float):
     return run
 
 
-def _wait(handler, flight: Flight, deadline_at: float) -> str:
-    """done, gone (client left), queued_late or running_late (the deadline passed)."""
-    clock, ticket = handler.srv.clock, flight.ticket
-    while not ticket.done.wait(POLL_S):
+def _wait(handler, flight: Flight, deadline_at: float, leader: bool) -> str:
+    """done, gone (client left), late (cannot finish in time, or the queue ate the time) or
+    running_late (the work started and ran past the deadline)."""
+    clock, ticket, adm = handler.srv.clock, flight.ticket, handler.srv.admission
+    while not ticket.done.is_set():
         if peer_gone(handler.connection):
             return "gone"
+        if adm.late(ticket, deadline_at, leader):
+            return "late"
         now = clock()
-        if ticket.state == "queued" and handler.srv.admission.recheck(ticket):
-            return "done"  # refused in the queue: its state is expired
         if ticket.state == "queued" and now >= deadline_at:
-            return "queued_late"
+            return "late"
         if now >= deadline_at + GRACE_S:
             return "running_late"
+        ticket.done.wait(POLL_S)
     return "done"
 
 
@@ -151,19 +155,21 @@ def _lead_or_follow(handler, backend, request: dict, k: str, deadline_at: float)
     for attempt in range(1, ATTEMPTS + 1):
         job = _job(srv, backend, request, k, deadline_at)
         try:
-            flight, leader = srv.flights.join(k, lambda job=job: adm.submit(job, deadline_at))
+            flight, leader = srv.flights.join(
+                k, deadline_at, lambda job=job: adm.submit(job, deadline_at)
+            )
         except Overloaded as over:
             return shed(handler, over)
         except Busy as over:
             return busy(handler, over)
         try:
-            outcome = _wait(handler, flight, deadline_at)
+            outcome = _wait(handler, flight, deadline_at, leader)
         finally:
             srv.flights.leave(k, flight)  # the last one out aborts a call still queued or running
         ticket = flight.ticket
         if outcome == "gone":
             return CLIENT_GONE
-        if outcome == "queued_late":
+        if outcome == "late":
             return shed(handler, adm.shed())
         if outcome == "running_late":  # the work started and ran out of time
             return handler._send(200, ground(backend, {**request, "deadline_ms": 0}))
@@ -173,14 +179,9 @@ def _lead_or_follow(handler, backend, request: dict, k: str, deadline_at: float)
             result: Outcome = ticket.result
             if leader or result.final or not again:
                 return _reply(handler, backend, request, result.answer)
-        elif ticket.state == "expired":  # the flight's own deadline ran out in the queue
+        elif ticket.state == "expired":  # every waiter's time ran out in the queue
             if not again:
-                return shed(handler, adm.shed() if not leader else _counted(adm))
+                return shed(handler, adm.shed())
         else:  # failed or cancelled: the model is down or the server is closing
             return handler._send(503, UNAVAILABLE, RETRY)
     return handler._send(503, UNAVAILABLE, RETRY)  # unreachable: the last attempt always answers
-
-
-def _counted(adm) -> Overloaded:
-    """The admission already counted this refusal when the job expired in the queue."""
-    return Overloaded(adm.retry_after_s(), 0.0, adm.load()["queue_depth"])
