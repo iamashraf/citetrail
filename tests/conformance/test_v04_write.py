@@ -175,6 +175,15 @@ def test_e29_the_hash_includes_keep_superseded_only_when_true():
     assert record_sha256(rec | {"keep_superseded": 0}) != absent  # 0 is not False
 
 
+def test_e29_the_keep_superseded_true_vector_is_pinned():
+    rec = {"id": "fees-cards-2026", "text": "# Card fees\n\nThe late payment fee is £12.\n",
+           "labels": ["public", "verified"], "effective_date": "2026-01-01",
+           "supersedes": ["fees-cards-2025"], "keep_superseded": True}  # fmt: skip
+    expect = "2851ed56c2cceba91d6d4b468c0a8a6cd27d6a293a56d60b34057fe0b8d9df58"
+    assert record_sha256(rec) == expect
+    assert record_sha256(rec | {"keep_superseded": False}) != expect
+
+
 def test_e29_the_v03_vector_is_unchanged():
     rec = {"id": "fees-cards-2026", "text": "# Card fees\n\nThe late payment fee is £12.\n",
            "labels": ["public", "verified"], "effective_date": "2026-01-01"}  # fmt: skip

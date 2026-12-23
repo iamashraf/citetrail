@@ -4,6 +4,7 @@ unroute cases (E-45, E-48 to E-54, E-62 to E-66)."""
 import json
 
 from citetrail.ingest import Store
+from citetrail.reader import Reader
 from retain_support import A, B, C, doc, failure, put, put_retain, retain
 
 
@@ -11,14 +12,20 @@ def state(store, name):
     return store.get(name)
 
 
-def test_e45_a_restart_keeps_every_retained_edition_superseded(ab, tmp_path):
+def test_e45_a_restart_keeps_every_retained_edition_superseded(ab):
     before = {n: state(ab, n) for n in (A, B)}
-    again = Store(ab.source, ab.out)  # a real restart: a new store over the same directories
-    again.start()
-    assert state(again, A) == before[A] | {"index_version": again.bundle.index_version}
-    assert state(again, B)["supersedes"] == [A]
-    assert again.bundle.concepts["fees/fees-a.md"].meta["status"] == "deprecated"
-    assert again.bundle.concepts["fees/fees-a.md"].meta["x-synapse-superseded_by"] == B
+    version = ab.bundle.index_version
+    for _ in range(2):  # a real restart each time: a new store over the same directories
+        again = Store(ab.source, ab.out)
+        again.start()
+        assert again.bundle.index_version == version
+        assert state(again, A) == before[A] | {"index_version": version}
+        assert state(again, B)["supersedes"] == [A]
+        a = again.bundle.concepts["fees/fees-a.md"]
+        assert a.meta["status"] == "deprecated" and a.meta["x-synapse-superseded_by"] == B
+        assert a.meta["x-synapse-valid_until"] == "2026-01-01"
+        assert again.put(B, retain(B, A))[1] == "noop"
+    assert Reader(again.bundle).servable(a, frozenset({"public"}), False, None) is False
 
 
 def test_e48_an_exact_repeat_at_the_document_cap_is_a_noop(tmp_path):

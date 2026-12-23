@@ -42,6 +42,8 @@ The runner does not exist yet (review item S12). Do not freeze 1.0 until it pass
 
 ## Contract v0.4 rev 5: retained editions (E-01 to E-67)
 
+Hash vector with keep_superseded true: the v0.3 record of I2 (labels sorted) plus supersedes [fees-cards-2025] and keep_superseded true has record_sha256 2851ed56c2cceba91d6d4b468c0a8a6cd27d6a293a56d60b34057fe0b8d9df58 (canonical JSON `{"effective_date":"2026-01-01","id":"fees-cards-2026","keep_superseded":true,"labels":["public","verified"],"supersedes":["fees-cards-2025"],"text":"# Card fees\n\nThe late payment fee is £12.\n"}`). With keep_superseded false or absent the hash is the v0.3 one.
+
 Run by `tests/conformance/test_v04_*.py`. Each pytest name starts with its case id (`test_e24b_...`).
 
 | Files | Cases | Result for citetrail |

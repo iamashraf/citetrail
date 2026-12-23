@@ -86,8 +86,15 @@ def ground(backend: BundleBackend, request: dict, rail=rails.check) -> dict:
     limit = min(request.get("max_items") or MAX_ITEMS, MAX_ITEMS)  # clamped, never rejected
     if len(result.citations) > limit:
         response["notes"] = ["truncated"]
+    citations = result.citations
+    if request.get("include_superseded") and not as_of:  # E21: newest first, then the cut
+        citations = sorted(
+            sorted(citations, key=lambda c: c.document),
+            key=lambda c: c.effective_date,
+            reverse=True,
+        )
     seen = set()
-    for c in result.citations[:limit]:
+    for c in citations[:limit]:
         text = normalise(c.text)
         eid = evidence_id(c.path or c.document, c.effective_date)
         if eid in seen:  # ids are unique within a response

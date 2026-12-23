@@ -81,4 +81,4 @@ def _check(
     if reason:
         return declined(reason, trace)
     trace.append("quoted from " + ", ".join(c.path for c in cited))
-    return Answer("cited", text, [citation(c) for c in cited], trace=trace)
+    return Answer("cited", text, [citation(c, reader.end(c)) for c in cited], trace=trace)

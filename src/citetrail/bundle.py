@@ -159,8 +159,9 @@ def _write_concepts(docs: dict[str, Doc], out: Path) -> None:
         front["sources"] = [{"resource": f"urn:synapse-docs:{stem}", "title": doc.title}]
         for key in ("audience", "approved_by", "effective_date"):
             front[f"x-synapse-{key}"] = str(doc.meta.get(key, ""))
-        if named and "valid_until" in doc.meta:  # a retained edition: the pair is always stored
+        if named and ("valid_until" in doc.meta or not newer):  # keep the id (E13)
             front["x-synapse-superseded_by"] = named
+        if "valid_until" in doc.meta:  # a retained edition always has both
             front["x-synapse-valid_until"] = str(doc.meta["valid_until"])
         if "labels" in doc.meta:
             front["x-synapse-labels"] = doc.meta["labels"]

@@ -101,7 +101,7 @@ def declined(reason: str, trace: list[str], reasoning: list[str] | None = None) 
     )
 
 
-def citation(c: Concept) -> Citation:
+def citation(c: Concept, end: date | None = None) -> Citation:
     stem = Path(c.path).stem
     newer = c.meta.get("x-synapse-superseded_by") or c.meta.get("superseded_by")
     return Citation(
@@ -114,5 +114,5 @@ def citation(c: Concept) -> Citation:
         tags=tuple(c.meta.get("tags") or ()),
         labels=tuple(sorted(concept_labels(c))),
         path=c.path,
-        valid_until=c.meta.get("x-synapse-valid_until"),
+        valid_until=end.isoformat() if end else None,
     )

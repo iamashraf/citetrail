@@ -195,3 +195,62 @@ def test_e38_a_superseded_seed_document_with_no_end_is_never_returned_for_as_of(
 
     assert not seen(as_of=date(2025, 6, 1)) and not seen()
     assert seen(include_superseded=True)
+
+
+def test_an_inverted_range_is_never_returned_for_as_of_and_always_for_include_superseded(ab):
+    ab.withdraw(A, "unrouted")
+    ab.put(A, doc(A, eff="2026-03-01"))  # restored dated after B: valid_until 2026-01-01
+    assert ab.get(A)["valid_until"] == "2026-01-01"
+    for as_of in ("2026-01-01", "2026-03-01", "2026-06-01", "2025-12-31"):
+        assert A not in shown(ab, as_of=as_of)
+    assert shown(ab, include_superseded=True) == {A, B}
+
+
+def test_e21_include_superseded_evidence_is_newest_first_and_cut_by_max_items(ab):
+    put_retain(ab, C, B)
+    quotes = [f"CANARY-{n} fee is {len(n)}." for n in (A, B, C)]
+    reply = {"action": "answer", "quote": "\n".join(quotes),
+             "sources": [f"/fees/{n}.md" for n in (A, B, C)]}  # fmt: skip
+    request = {
+        "query": "fee",
+        "labels": ["public"],
+        "deadline_ms": 5000,
+        "include_superseded": True,
+    }
+    got = ground(backend(ab, Scripted(reply)), request | {"max_items": 2})
+    assert [e["document_id"] for e in got["evidence"]] == [C, B] and got["notes"] == ["truncated"]
+
+
+def _seeded(tmp_path, *docs):
+    """A store whose source dir already holds hand-made documents, as citetrail build reads."""
+    from citetrail import bundle as okf
+    from citetrail.ingest import Store
+
+    source = tmp_path / "source"
+    source.mkdir()
+    for name, eff, extra in docs:
+        front = {"labels": ["public"], "effective_date": eff} | extra
+        (source / f"{name}.md").write_text(
+            okf._front(front) + f"# Fees {name}\n\nCANARY-{name} fee is {len(name)}.\n"
+        )
+    s = Store(source, tmp_path / "bundle")
+    s.start()
+    return s
+
+
+SEEDS = (("fees-sa", "2025-01-01", {"superseded_by": "fees-sb"}), ("fees-sb", "2026-01-01", {}))
+
+
+def test_e38_on_the_real_build_a_seed_whose_successor_is_gone_is_never_in_force(tmp_path):
+    s = _seeded(tmp_path, *SEEDS)
+    assert shown(s, as_of="2025-06-01") == {"fees-sa"}  # successor present: derived end (v0.3)
+    s.withdraw("fees-sb")
+    assert shown(s, as_of="2025-06-01") == set() and shown(s, as_of="2030-01-01") == set()
+    assert shown(s) == set() and shown(s, include_superseded=True) == {"fees-sa"}
+    old = evidence(s, "fees-sa", include_superseded=True)["evidence"][0]
+    assert old["superseded_by"] == "fees-sb" and old["valid_until"] is None
+
+
+def test_a_seed_with_a_live_successor_reports_its_derived_end(tmp_path):
+    old = evidence(_seeded(tmp_path, *SEEDS), "fees-sa", as_of="2025-06-01")["evidence"][0]
+    assert old["superseded_by"] == "fees-sb" and old["valid_until"] == "2026-01-01"

@@ -90,7 +90,7 @@ class Agent:
         return Answer(
             "cited",
             text,
-            [citation(c) for c in cited],
+            [citation(c, self.reader.end(c)) for c in cited],
             trace=self.trace,
             reasoning=self.reasoning,
         )

@@ -54,15 +54,24 @@ class Reader:
         start = edition_date(concept)
         if start is None or start > as_of:
             return False
-        newer = self.bundle.concepts.get(
-            self.bundle.resolve(str(concept.meta.get("superseded_by", "")), concept.path) or ""
-        )
+        newer = self._successor(concept)
         if newer and not visible(newer, labels):
             return False
-        end = valid_until(concept) or (newer and edition_date(newer))  # a stored end wins (D2)
+        end = self.end(concept)
         if not end:  # superseded with no end known (a seed document): never in force (E9, E13)
-            return not concept.meta.get("superseded_by")
+            return not (
+                concept.meta.get("superseded_by") or concept.meta.get("x-synapse-superseded_by")
+            )
         return end > as_of
+
+    def end(self, concept: Concept) -> date | None:
+        """Where an edition stops: its stored valid_until (D2), else its successor's start."""
+        newer = self._successor(concept)
+        return valid_until(concept) or (edition_date(newer) if newer else None)
+
+    def _successor(self, concept: Concept) -> Concept | None:
+        path = self.bundle.resolve(str(concept.meta.get("superseded_by", "")), concept.path)
+        return self.bundle.concepts.get(path or "")
 
     def servable(
         self, concept: Concept, labels: frozenset[str], past: bool, as_of: date | None
