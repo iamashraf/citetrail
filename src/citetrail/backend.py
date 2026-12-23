@@ -45,6 +45,8 @@ class OKFBackend:
         k: int = 4,
         embedder: Embedder | None = None,
         embeddings_cache: Path | None = None,
+        scope_gate: bool = False,
+        span_judge: bool = False,
     ):
         if mode not in MODES:
             raise ValueError(f"unknown mode: {mode}")
@@ -57,6 +59,8 @@ class OKFBackend:
         self.today = today
         self.mode = mode
         self.k = k
+        self.scope_gate = scope_gate
+        self.span_judge = span_judge
         self.embedder = embedder if mode == "retrieve_first" else None
 
     def warm(self) -> None:
@@ -141,7 +145,9 @@ class OKFBackend:
         if len(question) > MAX_QUESTION:
             return Answer("replaced", REFUSAL, failures=["input_too_long"])
         query = self._query(question, labels, True, as_of, include_superseded, deadline_ms)
-        pending = prepare_first(Reader(self.bundle), self.retriever, self.k, query)
+        pending = prepare_first(
+            Reader(self.bundle), self.retriever, self.k, query, self.scope_gate, self.span_judge
+        )
         if isinstance(pending, Answer):
             return pending
 
@@ -171,8 +177,18 @@ class OKFBackend:
     def _run(self, query: Query) -> Answer:
         reader = Reader(self.bundle)
         if self.mode == "retrieve_first":
-            return retrieve_first(reader, self.llm, self.retriever, self.k, query)
+            return retrieve_first(
+                reader, self.llm, self.retriever, self.k, query, self.scope_gate, self.span_judge
+            )
         return Agent(reader, self.llm, self.max_steps, query).run()
+
+
+def flag(cfg: dict, name: str) -> bool:
+    """A config switch: only a real true or false, so "false" in quotes is an error, not on."""
+    value = cfg.get(name, False)
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be true or false, not {value!r}")
+    return value
 
 
 def load_config(path: Path) -> dict:
@@ -190,6 +206,8 @@ def load_backend(path: Path = Path("config.yaml")) -> OKFBackend:
     llm = OllamaClient(cfg["model"], cfg["base_url"], cfg["num_ctx"], keep_alive=cfg["keep_alive"])
     root = path.parent / cfg["bundle"]
     mode = cfg.get("mode", "agent")
+    if mode != "retrieve_first" and (cfg.get("scope_gate") or cfg.get("span_judge")):
+        log.warning("scope_gate and span_judge only apply in mode retrieve_first: ignored")
     embedder = None
     if mode == "retrieve_first" and cfg.get("embed_model"):
         embedder = CachedEmbedder(
@@ -204,6 +222,8 @@ def load_backend(path: Path = Path("config.yaml")) -> OKFBackend:
         cfg.get("retrieve_k", 4),
         embedder,
         root.with_name(f"{root.name}.embeddings.json"),
+        flag(cfg, "scope_gate"),
+        flag(cfg, "span_judge"),
     )
     backend.retriever.ready.wait(WARM_WAIT)  # a cold start builds the index once, then it is a file
     return backend

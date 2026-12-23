@@ -19,6 +19,7 @@ from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapProp
 ALLOWED = frozenset(
     {
         "citetrail.action",
+        "citetrail.added_ms",
         "citetrail.cited",
         "citetrail.failures",
         "citetrail.offered",
