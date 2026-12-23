@@ -13,10 +13,10 @@ from citetrail.support import Query, chat, citation, declined, parse_reply, time
 def retrieve_first(
     reader: Reader, llm: LLMClient, retriever: Retriever, k: int, q: Query
 ) -> Answer:
-    old_ok = q.past or q.include_superseded or q.as_of is not None
+    past = q.past or q.include_superseded
     read: dict[str, Concept] = {}
     trace: list[str] = []
-    shown = _shown(reader, retriever, k, q, old_ok, read, trace)
+    shown = _shown(reader, retriever, k, q, past, read, trace)
     telemetry.record({"citetrail.offered": list(read)})
     if not shown:
         return declined("model_declined", trace)
@@ -42,7 +42,7 @@ def _shown(
     retriever: Retriever,
     k: int,
     q: Query,
-    old_ok: bool,
+    past: bool,
     read: dict[str, Concept],
     trace: list[str],
 ) -> list[str]:
@@ -50,13 +50,14 @@ def _shown(
     pool = [
         c
         for c in reader.bundle.concepts.values()
-        if visible(c, q.labels) and (old_ok or c.meta.get("status") != "deprecated")
+        if visible(c, q.labels)
+        and (past or q.as_of is not None or c.meta.get("status") != "deprecated")
     ]
     shown = []
     left = time_left(q.end).get("timeout", QUERY_TIMEOUT)
     for c in retriever.search(pool, q.question, k, left):
         before = set(read)
-        text = reader.open(c.path, q.labels, old_ok, read, trace, q.as_of)
+        text = reader.open(c.path, q.labels, past, read, trace, q.as_of)
         if new := set(read) - before:  # a refused or repeated file adds nothing
             body = read[next(iter(new))].body
             head = text.split("\nRelated:\n")[0]  # the Related list only costs prompt tokens

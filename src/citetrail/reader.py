@@ -82,6 +82,9 @@ class Reader:
         note = ""
         if concept.meta.get("status") == "deprecated" and not old_ok:
             swap = self._replacement(concept, labels)
+            # the replacement may itself be an old edition: it needs the same permission
+            if swap and swap[1].meta.get("status") == "deprecated":
+                swap = swap if past or (as_of and self.in_force(swap[1], as_of)) else None
             if swap is None:
                 trace.append(f"refused superseded {path}")
                 return f"/{path} is superseded and the question is not about the past."
