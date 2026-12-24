@@ -208,7 +208,7 @@ def test_list_filters_and_bad_filters(api):
 
 def test_ingest_off_declares_it_and_no_write_limits(start):
     caps = start(write_token=None).caps().json()
-    assert caps["contract"] == "0.5"
+    assert caps["contract"] == "0.6"
     assert "ingest" not in caps["supports"] and "ingest_async" not in caps["supports"]
     assert "max_document_bytes" not in caps["limits"] and "ingest_labels" not in caps
 

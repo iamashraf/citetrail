@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import cast
 
-from citetrail import documents_api, purge_api, serve_ground, telemetry
+from citetrail import documents_api, latency, purge_api, serve_ground, telemetry
 from citetrail.admission import Admission
 from citetrail.answer_cache import AnswerCache, Flights
 from citetrail.bundle import Bundle
@@ -33,7 +33,9 @@ LOOPBACK = ("127.0.0.1", "::1", "localhost")
 # Retry-After from the model wait, not from the search wait.
 MAX_PREPARING = 16
 MAX_FOLLOWERS = 128  # threads that wait on another caller's identical question
+MAX_INFLIGHT = MAX_PREPARING + MAX_FOLLOWERS  # limits.max_inflight
 READY_TTL_S = 5.0  # how long a model reachability answer is reused
+STAGE_NAMES = ("retrieve", "queue", "model", "verify")
 ROUTES = {
     ("POST", "/v1/ground"): "ground",
     ("GET", "/v1/capabilities"): "capabilities",
@@ -84,7 +86,30 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         """Silent: the default writes the request line, and error lines can echo input."""
 
+    def _ground_reply(self, payload: dict) -> dict:
+        """Record a finished answer for capabilities.latency and add timings_ms when asked."""
+        total = round((time.monotonic() - self.received) * 1000)
+        hit = self.kind == "cache_hit"
+        if payload.get("reason") == "deadline":
+            self.srv.window.deadline()
+        elif hit or self.stages:  # a rails refusal ran no search: not a measure of an answer
+            kind = "cache_hit" if hit else ("found" if payload["status"] == "found" else "none")
+            self.srv.window.done(kind, total, self.stages)
+        if not self.timings:
+            return payload
+        parts = {k: 0 if hit else self.stages.get(k, 0) for k in STAGE_NAMES}
+        return {
+            **payload,
+            "timings_ms": {**parts, "total": max(total, sum(parts.values()))},
+            "cache": "hit" if hit else "miss",
+        }
+
     def _send(self, status: int, payload: dict, headers: dict | None = None) -> int:
+        if self.in_ground:
+            if status == 200 and "status" in payload:
+                payload = self._ground_reply(payload)
+            elif status in (429, 503) and payload.get("error") in ("busy", "overloaded"):
+                self.srv.window.shed()
         body = json.dumps(payload).encode()
         self.send_response(status)
         for key, value in {"Content-Type": "application/json", **(headers or {})}.items():
@@ -139,6 +164,7 @@ class Handler(BaseHTTPRequestHandler):
         except Invalid as err:
             status = {"content_type": 415, "too_large": 413}.get(str(err), 422)
             return self._send(status, {"error": "invalid", "field": str(err)})
+        self.in_ground, self.timings = True, bool(request.get("timings"))
         try:
             # deadline_ms is the time left when the host sent it: it counts from the first byte
             return serve_ground.run(self, request)
@@ -166,7 +192,7 @@ class Handler(BaseHTTPRequestHandler):
             case "ground":
                 return self._ground()
             case "capabilities":
-                return self._send(200, with_load(self.srv.capabilities, self.srv.admission.load()))
+                return self._send(200, with_load(self.srv))
             case "healthz":
                 return self._send(200, {"status": "ok"})
             case _:
@@ -177,6 +203,8 @@ class Handler(BaseHTTPRequestHandler):
     def _handle(self) -> None:
         self.received = start = time.monotonic()
         self.note = ""  # extra words for this request's log line (no question text)
+        self.stages, self.kind, self.in_ground, self.timings = {}, None, False, False
+        latency.STAGES.set(self.stages)  # the stage log lines fill it, in a slot worker too
         # continue the host's trace and log its id (never the question)
         with telemetry.continued(
             self.headers.get("traceparent"), self.headers.get("tracestate")
@@ -205,7 +233,9 @@ class _Server(ThreadingHTTPServer):
     write_token: str | None = None
     purge_token: str | None = None
     max_concurrency: int = 1
+    max_inflight: int = MAX_INFLIGHT
     admission: Admission
+    window: latency.Window
     cache: AnswerCache
     flights: Flights
     preparing: threading.BoundedSemaphore  # leaders that are searching, before their model call
@@ -293,6 +323,7 @@ def make_server(
         store.on_purge = lambda: purge_api.forget(server)
     server.clock, server.ready_lock, server.ready_cache = time.monotonic, threading.Lock(), None
     server.admission = Admission(max_concurrency, queue_max, min_service_s, service_s, server.clock)
+    server.window = latency.Window(server.clock)
     server.cache, server.flights = AnswerCache(cache_ttl_s, clock=server.clock), Flights()
     server.preparing = threading.BoundedSemaphore(MAX_PREPARING)
     server.followers = threading.BoundedSemaphore(MAX_FOLLOWERS)

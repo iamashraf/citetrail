@@ -14,7 +14,7 @@ MAX_LABELS, MAX_LABEL_CHARS = 32, 64
 MAX_TAGS, MAX_TAG_CHARS = 32, 64  # the same bounds as a PUT's tags
 FIELDS = {
     "query", "labels", "deadline_ms", "as_of", "include_superseded", "max_items", "want_draft",
-    "tags", "max_evidence_chars", "max_evidence_tokens",
+    "tags", "max_evidence_chars", "max_evidence_tokens", "cache", "timings",
 }  # fmt: skip
 
 
@@ -57,6 +57,9 @@ def validate(body: object) -> dict:
             raise Invalid("as_of") from None
     _flag(body, "include_superseded")
     _flag(body, "want_draft")
+    _flag(body, "timings")
+    if body.get("cache", "bypass") != "bypass":  # the one value the contract names
+        raise Invalid("cache")
     items = body.get("max_items", 1)
     if type(items) is not int or items < 1:  # a larger one is clamped in ground, not rejected
         raise Invalid("max_items")

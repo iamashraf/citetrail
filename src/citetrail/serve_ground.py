@@ -15,6 +15,7 @@ import contextvars
 import select
 import ssl
 import sys
+import uuid
 from collections.abc import Callable
 
 from citetrail import answer_cache, cancel, rails
@@ -27,6 +28,7 @@ from citetrail.ground import ground
 POLL_S = 0.05  # how often a waiting handler looks at the client and the clock
 GRACE_S = 0.05  # a running call may pass its deadline by this much before it is aborted
 ATTEMPTS = 3  # a follower may take the model again this often when the shared answer was a miss
+BYPASS = "bypass:"  # key prefix of a request with cache:"bypass": unique, so it joins no flight
 CLIENT_GONE = 499  # logged only: nothing is written to a closed socket
 
 
@@ -131,7 +133,7 @@ def _outcome(srv, backend, k: str, answer: Answer, degraded: bool) -> Outcome:
     in the slot; either one keeps the answer out of the cache."""
     retriever = getattr(backend, "retriever", None)
     final = answer_cache.cacheable(answer, degraded or bool(retriever and retriever.degraded()))
-    if final:
+    if final and not k.startswith(BYPASS):  # a bypass call neither reads nor fills the cache
         srv.cache.put(k, answer)
     return Outcome(answer, final)
 
@@ -227,8 +229,11 @@ def run(handler, request: dict) -> int:
     backend = srv.backend  # one snapshot: the key, the bundle and the model call agree
     if request["deadline_ms"] <= 0 or rails.check(request["query"]):
         return handler._send(200, ground(backend, request))  # no model needed
+    if request.get("cache") == "bypass":
+        return _lead_or_follow(handler, backend, request, BYPASS + uuid.uuid4().hex, deadline_at)
     k = answer_cache.key(request, backend.bundle.index_version)
     if (hit := srv.cache.get(k)) is not None:
+        handler.kind = "cache_hit"
         handler.note = f" cache=hit hits={srv.cache.hits} misses={srv.cache.misses}"
         return _reply(handler, backend, request, hit)
     return _lead_or_follow(handler, backend, request, k, deadline_at)

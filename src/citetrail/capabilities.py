@@ -12,7 +12,7 @@ from citetrail.ingest_purge import MAX_TOMBSTONES
 from citetrail.llm import LLMClient
 
 MAX_CAPS_TAGS = 256  # the list is for discovery: the first 256 in sorted order
-CONTRACT = "0.5"  # additive since 0.2: a 0.2, 0.3 or 0.4 host keeps working
+CONTRACT = "0.6"  # additive since 0.2: a 0.2 to 0.5 host keeps working
 
 
 class BundleBackend(KnowledgeBackend, Protocol):
@@ -26,9 +26,27 @@ class BundleBackend(KnowledgeBackend, Protocol):
         ...
 
 
-def with_load(caps: dict, load: dict) -> dict:
-    """The capabilities with the live queue numbers: a copy, the shared dict never changes."""
-    return {**caps, "load": load, "p95_ms": load["p95_ms"]}  # one measured value, not two
+def with_load(srv) -> dict:
+    """The capabilities with the live numbers: a copy, the shared dict never changes.
+
+    Contract 0.6, all additive and feature-detected: limits.model_concurrency (the model slots,
+    equal to max_concurrency), max_inflight and queue_max, supports.shed and timings, the measured
+    latency, and load.cache_hit_rps, retrieve_rps and model_rps."""
+    caps, load = srv.capabilities, srv.admission.load()
+    limits = {
+        **caps["limits"],
+        "model_concurrency": caps["limits"]["max_concurrency"],
+        "max_inflight": srv.max_inflight,
+        "queue_max": load["queue_max"],
+    }
+    return {
+        **caps,
+        "limits": limits,
+        "supports": {**caps["supports"], "shed": True, "timings": True},
+        "load": {**load, **srv.window.rates(srv.admission.slots)},
+        "latency": srv.window.latency(),
+        "p95_ms": load["p95_ms"],  # one measured value, not two
+    }
 
 
 def capabilities(

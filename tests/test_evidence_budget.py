@@ -142,6 +142,6 @@ def test_unit_small_budget_is_never_empty_and_its_sha_is_of_the_returned_text(ba
 
 def test_unit_capabilities_advertise_the_budget(backend_for):
     caps = capabilities(backend_for(Scripted()), 1)
-    assert CONTRACT == "0.5" and caps["contract"] == "0.5"
+    assert CONTRACT == "0.6" and caps["contract"] == "0.6"
     assert caps["supports"]["evidence_budget"] is True
     assert caps["limits"]["evidence_chars_per_token"] == CHARS_PER_TOKEN

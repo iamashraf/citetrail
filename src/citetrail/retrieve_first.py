@@ -6,7 +6,7 @@ import sys
 import time
 from dataclasses import dataclass
 
-from citetrail import grounding, scope_gate, span_judge, telemetry
+from citetrail import grounding, latency, scope_gate, span_judge, telemetry
 from citetrail.bundle import Concept
 from citetrail.contract import Answer
 from citetrail.llm import LLMClient
@@ -144,6 +144,7 @@ def _log_stages(
         )
     if os.environ.get("CITETRAIL_LOG_QUERY") == "1":
         line += f" query={q.question!r}"
+    latency.record_stages(retrieve=retrieve_ms, queue=queue_ms, model=model_ms, verify=verify_ms)
     print(line, file=sys.stderr)
 
 

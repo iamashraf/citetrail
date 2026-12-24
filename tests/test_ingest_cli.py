@@ -68,7 +68,7 @@ def test_serve_ingests_and_a_restart_rebuilds_from_source(tmp_path):
     try:
         assert url.startswith("http://127.0.0.1:")
         caps = call("GET", url + "/v1/capabilities", READ).json()
-        assert caps["contract"] == "0.5" and caps["supports"]["ingest"] is True
+        assert caps["contract"] == "0.6" and caps["supports"]["ingest"] is True
         assert caps["ingest_labels"] == ["public"]
         r = call("PUT", url + "/v1/documents/fees-cards", WRITE, json=body)
         assert r.status_code == 200
