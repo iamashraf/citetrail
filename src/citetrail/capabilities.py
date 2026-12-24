@@ -4,6 +4,7 @@ from typing import Any, Protocol
 
 from citetrail.bundle import DOC_ID, RESERVED, Bundle, concept_labels
 from citetrail.contract import KnowledgeBackend
+from citetrail.evidence import CHARS_PER_TOKEN
 from citetrail.ground import MAX_ITEMS, PROVIDER, normalise
 from citetrail.ground_request import MAX_BODY_BYTES, MAX_DEADLINE_MS, MAX_QUERY_CHARS
 from citetrail.ingest import Store
@@ -11,7 +12,7 @@ from citetrail.ingest_purge import MAX_TOMBSTONES
 from citetrail.llm import LLMClient
 
 MAX_CAPS_TAGS = 256  # the list is for discovery: the first 256 in sorted order
-CONTRACT = "0.4"  # additive since 0.2: a 0.2 or 0.3 host keeps working
+CONTRACT = "0.5"  # additive since 0.2: a 0.2, 0.3 or 0.4 host keeps working
 
 
 class BundleBackend(KnowledgeBackend, Protocol):
@@ -52,9 +53,11 @@ def capabilities(
             "max_deadline_ms": MAX_DEADLINE_MS,
             "max_body_bytes": MAX_BODY_BYTES,
             "max_concurrency": max_concurrency,
+            "evidence_chars_per_token": CHARS_PER_TOKEN,
         },
         "supports": {
             "draft": False, "as_of": True, "include_superseded": True, "tags": True,
+            "evidence_budget": True,
         },
         "p95_ms": None,  # not measured yet
     }  # fmt: skip

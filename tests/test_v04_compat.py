@@ -13,7 +13,7 @@ V03_ENTRY = {"revision", "content_sha256", "labels", "effective_date", "tags", "
 
 def test_capabilities_declare_retain_and_the_past_flags(api):
     caps = api.caps().json()
-    assert caps["contract"] == "0.4" and re.fullmatch(r"\d+\.\d+", caps["contract"])
+    assert caps["contract"] == "0.5" and re.fullmatch(r"\d+\.\d+", caps["contract"])
     assert caps["supports"]["supersedes_mode"] == "retain"  # E1
     assert caps["supports"]["include_superseded"] is True  # E2
     assert caps["supports"]["as_of"] is True
@@ -21,7 +21,7 @@ def test_capabilities_declare_retain_and_the_past_flags(api):
 
 def test_a_read_only_provider_declares_no_supersedes_mode(start):
     caps = start(write_token=None).caps().json()
-    assert "supersedes_mode" not in caps["supports"] and caps["contract"] == "0.4"
+    assert "supersedes_mode" not in caps["supports"] and caps["contract"] == "0.5"
 
 
 def test_every_v03_capabilities_key_is_still_there(api):

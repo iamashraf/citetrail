@@ -5,6 +5,7 @@ import unicodedata
 from datetime import date
 
 from citetrail.errors import Invalid
+from citetrail.evidence import CHARS_PER_TOKEN
 
 MAX_QUERY_CHARS = 500
 MAX_BODY_BYTES = 16 * 1024
@@ -13,7 +14,7 @@ MAX_LABELS, MAX_LABEL_CHARS = 32, 64
 MAX_TAGS, MAX_TAG_CHARS = 32, 64  # the same bounds as a PUT's tags
 FIELDS = {
     "query", "labels", "deadline_ms", "as_of", "include_superseded", "max_items", "want_draft",
-    "tags",
+    "tags", "max_evidence_chars", "max_evidence_tokens",
 }  # fmt: skip
 
 
@@ -66,8 +67,16 @@ def validate(body: object) -> dict:
         or not all(isinstance(t, str) and 0 < len(t) <= MAX_TAG_CHARS for t in tags)
     ):  # an unknown tag is a none, so only the shape is checked here
         raise Invalid("tags")
+    budgets = []
+    for field, per in (("max_evidence_chars", 1), ("max_evidence_tokens", CHARS_PER_TOKEN)):
+        if field in body:
+            value = body[field]
+            if type(value) is not int or value < 1:  # no upper bound: a large one returns it whole
+                raise Invalid(field)
+            budgets.append(value * per)
     return {
         **{k: v for k, v in body.items() if k in FIELDS},  # unknown fields are ignored
+        **({"evidence_budget_chars": min(budgets)} if budgets else {}),
         "labels": sorted(set(labels)),
         "tags": sorted(set(tags)),
         "deadline_ms": min(deadline, MAX_DEADLINE_MS),

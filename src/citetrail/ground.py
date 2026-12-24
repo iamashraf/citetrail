@@ -10,6 +10,7 @@ from typing import Any, Protocol
 from citetrail import rails
 from citetrail.bundle import Bundle
 from citetrail.contract import KnowledgeBackend
+from citetrail.evidence import size
 
 MAX_ITEMS = 5
 PROVIDER = {"name": "citetrail", "version": version("citetrail")}
@@ -98,8 +99,16 @@ def ground(backend: BundleBackend, request: dict, rail=rails.check) -> dict:
             reverse=True,
         )
     seen = set()
+    budget = request.get("evidence_budget_chars")  # one budget for all the items together
     for c in citations[:limit]:
-        text = normalise(c.text)
+        sized = None
+        if budget is not None:
+            if budget <= 0 or (response["evidence"] and response["evidence"][-1]["exceeds_budget"]):
+                response["notes"] = ["truncated"]
+                break
+            sized = size(c.text, result.answer, budget, normalise)
+            budget -= len(sized.text)
+        text = sized.text if sized else normalise(c.text)
         eid = evidence_id(c.path or c.document, c.effective_date)
         if eid in seen:  # ids are unique within a response
             continue
@@ -115,6 +124,11 @@ def ground(backend: BundleBackend, request: dict, rail=rails.check) -> dict:
                 "effective_date": c.effective_date,
                 "superseded_by": c.superseded_by,
                 "valid_until": c.valid_until,
+                **(
+                    {"evidence_truncated": sized.truncated, "exceeds_budget": sized.exceeds}
+                    if sized
+                    else {}
+                ),
             }
         )
     return response

@@ -43,7 +43,7 @@ def test_healthz_and_capabilities(url):
     assert httpx.get(url + "/healthz").status_code == 200
     assert httpx.get(url + "/v1/capabilities").status_code == 401
     caps = httpx.get(url + "/v1/capabilities", headers=AUTH)
-    assert caps.status_code == 200 and caps.json()["contract"] == "0.4"
+    assert caps.status_code == 200 and caps.json()["contract"] == "0.5"
 
 
 def test_ground_needs_the_token_and_returns_the_canned_answer(url):
