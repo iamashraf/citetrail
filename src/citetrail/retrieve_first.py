@@ -1,5 +1,7 @@
 """Retrieve-first: search, then ONE model call that quotes shown text word for word or declines."""
 
+import hashlib
+import os
 import sys
 import time
 from dataclasses import dataclass
@@ -47,13 +49,15 @@ class Pending:
             raw = chat(llm, self.messages, end, temperature=0, num_predict=MAX_QUOTE_TOKENS, **left)
         model_ms = round((time.monotonic() - model_start) * 1000)
         if raw is None:
-            _log_stages(self.retrieve_ms, queue_ms, model_ms)
+            _log_stages(self.q, self.retrieve_ms, queue_ms, model_ms)
             return declined("deadline", self.trace)
         check_start = time.monotonic()
         answer = _check(self.reader, self.q, raw, self.read, self.trace)
+        verify_ms = round((time.monotonic() - check_start) * 1000)
         _log_stages(
-            self.retrieve_ms, queue_ms, model_ms, round((time.monotonic() - check_start) * 1000)
-        )
+            self.q, self.retrieve_ms, queue_ms, model_ms, verify_ms,
+            [c.document for c in answer.citations],
+        )  # fmt: skip
         if self.judge and answer.status == "cited":
             answer, ms = self._judged(llm, answer, end)
             added += ms
@@ -101,11 +105,11 @@ def prepare(
     retrieve_ms = round((time.monotonic() - started) * 1000)
     telemetry.record({"citetrail.offered": list(read)})
     if not shown:
-        _log_stages(retrieve_ms)
+        _log_stages(q, retrieve_ms)
         return declined("model_declined", trace)
     left = time_left(q.end)
     if left and left["timeout"] <= 0:
-        _log_stages(retrieve_ms)
+        _log_stages(q, retrieve_ms)
         return declined("deadline", trace)
     messages = [
         {"role": "system", "content": RETRIEVE_SYSTEM},
@@ -117,10 +121,23 @@ def prepare(
     return Pending(reader, q, messages, read, trace, gate, judge, retrieve_ms, time.monotonic())
 
 
-def _log_stages(retrieve_ms: int, queue_ms: int = 0, model_ms: int = 0, verify_ms: int = 0) -> None:
-    """One log line per answered question: where its time went. No question or answer text."""
+def _log_stages(
+    q: Query,
+    retrieve_ms: int,
+    queue_ms: int = 0,
+    model_ms: int = 0,
+    verify_ms: int = 0,
+    docs: list[str] | None = None,
+) -> None:
+    """One log line per answered question: where its time went, which question (hash and length)
+    and which documents it cited. The question text is logged only with CITETRAIL_LOG_QUERY=1,
+    for a named debug window: callers may put personal data in it."""
+    digest = hashlib.sha256(q.question.encode()).hexdigest()[:12]
     times = f"retrieve={retrieve_ms}ms queue={queue_ms}ms model={model_ms}ms verify={verify_ms}ms"
-    print(f"stages {times}", file=sys.stderr)
+    line = f"stages q={digest}/{len(q.question)} {times} docs={','.join(docs or [])}"
+    if os.environ.get("CITETRAIL_LOG_QUERY") == "1":
+        line += f" query={q.question!r}"
+    print(line, file=sys.stderr)
 
 
 def _shown(

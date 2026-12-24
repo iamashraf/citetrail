@@ -126,8 +126,19 @@ def test_unit_prompt_tells_the_model_to_decline_own_account_and_other_bank_quest
 def test_unit_each_answer_logs_where_its_time_went_without_question_text(make_bundle, capsys):
     ask(make_bundle, Scripted(quote("The late payment fee is £12.", CARDS)))
     err = capsys.readouterr().err
-    assert re.search(r"stages retrieve=\d+ms queue=\d+ms model=\d+ms verify=\d+ms", err)
+    assert re.search(
+        r"stages q=[0-9a-f]{12}/\d+ retrieve=\d+ms queue=\d+ms model=\d+ms verify=\d+ms", err
+    )
+    assert "docs=fees-cards" in err
     assert "late payment" not in err
+
+
+def test_unit_the_question_text_is_logged_only_with_the_debug_flag(
+    make_bundle, capsys, monkeypatch
+):
+    monkeypatch.setenv("CITETRAIL_LOG_QUERY", "1")
+    ask(make_bundle, Scripted(quote("The late payment fee is £12.", CARDS)))
+    assert "query='late payment fee'" in capsys.readouterr().err
 
 
 def test_unit_decline_is_final_after_one_call(make_bundle):
