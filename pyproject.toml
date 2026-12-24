@@ -42,3 +42,5 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+addopts = "-m 'not heavy'"
+markers = ["heavy: starts Synapse's real knowledge service in child processes (CPU heavy); run with -m heavy in an announced window"]

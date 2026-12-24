@@ -150,3 +150,11 @@ def serve(make_bundle):
     for server in started:
         server.shutdown()
         server.server_close()
+
+
+def pytest_collection_modifyitems(items):
+    """tests/synapse_ground starts Synapse's real knowledge service in child processes: mark it
+    heavy so a routine run skips it (pytest -m heavy, in an announced window)."""
+    for item in items:
+        if "synapse_ground" in item.path.parts:
+            item.add_marker(pytest.mark.heavy)
