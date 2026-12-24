@@ -97,6 +97,17 @@ class OllamaEmbedder:
         return vectors
 
 
+def _split(data: dict[str, Any]) -> dict[str, int]:
+    """Load, prompt and decode time (ms), token counts and the length of any hidden thinking."""
+    ms = lambda key: round((data.get(key) or 0) / 1e6)  # noqa: E731 (ns to ms)
+    return {
+        "load": ms("load_duration"), "prompt": ms("prompt_eval_duration"),
+        "decode": ms("eval_duration"), "in": data.get("prompt_eval_count") or 0,
+        "out": data.get("eval_count") or 0,
+        "think": len(data.get("message", {}).get("thinking") or ""),
+    }  # fmt: skip
+
+
 class OllamaClient:
     def __init__(
         self,
@@ -110,12 +121,17 @@ class OllamaClient:
         self.num_ctx = num_ctx
         self.keep_alive = keep_alive
         self._http = httpx.Client(base_url=base_url, timeout=TIMEOUT, transport=transport)
+        self._last = threading.local()  # the Ollama timing split of this thread's last chat
         # chat runs on the async client (so it can be cancelled); a test transport must serve both
         self._async = httpx.AsyncClient(
             base_url=base_url,
             timeout=TIMEOUT,
             transport=cast("httpx.AsyncBaseTransport | None", transport),
         )
+
+    def split(self) -> dict[str, int]:
+        """Where Ollama spent this thread's last chat (ms, tokens), for the stage log."""
+        return getattr(self._last, "split", {})
 
     def ping(self) -> None:
         """Is Ollama up? A metadata request: it loads no model and generates nothing."""
@@ -179,6 +195,7 @@ class OllamaClient:
                 "gen_ai.usage.output_tokens": data.get("eval_count"),
             }
         )
+        self._last.split = _split(data)
         if thinking is not None and data["message"].get("thinking"):
             thinking.append(data["message"]["thinking"])
         if data.get("done_reason") == "length":

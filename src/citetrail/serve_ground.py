@@ -12,6 +12,7 @@ wants the reply must keep its side open until it has read it.
 """
 
 import contextvars
+import hashlib
 import select
 import ssl
 import sys
@@ -229,6 +230,11 @@ def run(handler, request: dict) -> int:
         return handler._send(200, ground(backend, request))  # no model needed
     k = answer_cache.key(request, backend.bundle.index_version)
     if (hit := srv.cache.get(k)) is not None:
+        digest = hashlib.sha256(request["query"].encode()).hexdigest()[:12]
+        print(  # no question text: the hash and length only
+            f"cache hit q={digest}/{len(request['query'])} hits={srv.cache.hits} "
+            f"misses={srv.cache.misses}", file=sys.stderr,
+        )  # fmt: skip
         return _reply(handler, backend, request, hit)
     return _lead_or_follow(handler, backend, request, k, deadline_at)
 

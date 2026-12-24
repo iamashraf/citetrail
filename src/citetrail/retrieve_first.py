@@ -48,15 +48,16 @@ class Pending:
         with telemetry.span("chat"):
             raw = chat(llm, self.messages, end, temperature=0, num_predict=MAX_QUOTE_TOKENS, **left)
         model_ms = round((time.monotonic() - model_start) * 1000)
+        split = getattr(llm, "split", dict)()  # fakes and other clients have none
         if raw is None:
-            _log_stages(self.q, self.retrieve_ms, queue_ms, model_ms)
+            _log_stages(self.q, self.retrieve_ms, queue_ms, model_ms, split=split)
             return declined("deadline", self.trace)
         check_start = time.monotonic()
         answer = _check(self.reader, self.q, raw, self.read, self.trace)
         verify_ms = round((time.monotonic() - check_start) * 1000)
         _log_stages(
             self.q, self.retrieve_ms, queue_ms, model_ms, verify_ms,
-            [c.document for c in answer.citations],
+            [c.document for c in answer.citations], split,
         )  # fmt: skip
         if self.judge and answer.status == "cited":
             answer, ms = self._judged(llm, answer, end)
@@ -128,6 +129,7 @@ def _log_stages(
     model_ms: int = 0,
     verify_ms: int = 0,
     docs: list[str] | None = None,
+    split: dict[str, int] | None = None,
 ) -> None:
     """One log line per answered question: where its time went, which question (hash and length)
     and which documents it cited. The question text is logged only with CITETRAIL_LOG_QUERY=1,
@@ -135,6 +137,11 @@ def _log_stages(
     digest = hashlib.sha256(q.question.encode()).hexdigest()[:12]
     times = f"retrieve={retrieve_ms}ms queue={queue_ms}ms model={model_ms}ms verify={verify_ms}ms"
     line = f"stages q={digest}/{len(q.question)} {times} docs={','.join(docs or [])}"
+    if split:  # Ollama's own account of the model step
+        line += (
+            f" ollama load={split['load']}ms prompt={split['prompt']}ms/{split['in']}tok"
+            f" decode={split['decode']}ms/{split['out']}tok think={split['think']}ch"
+        )
     if os.environ.get("CITETRAIL_LOG_QUERY") == "1":
         line += f" query={q.question!r}"
     print(line, file=sys.stderr)

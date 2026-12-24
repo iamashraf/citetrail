@@ -359,3 +359,12 @@ def test_integration_over_http(make_bundle):
     finally:
         server.shutdown()
     assert body["status"] == "found" and body["evidence"][0]["document_id"] == "fees-cards"
+
+
+def test_unit_stage_line_carries_the_ollama_split_when_the_client_has_one(make_bundle, capsys):
+    llm = Scripted(quote("The late payment fee is £12.", CARDS))
+    llm.split = lambda: {"load": 5, "prompt": 40, "decode": 700, "in": 800, "out": 30, "think": 120}
+    ask(make_bundle, llm)
+    err = capsys.readouterr().err
+    assert "ollama load=5ms prompt=40ms/800tok decode=700ms/30tok think=120ch" in err
+    assert "late payment" not in err

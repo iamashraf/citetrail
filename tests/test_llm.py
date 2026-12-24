@@ -80,3 +80,24 @@ def test_int_a_read_timeout_over_http_is_none_deadline_not_503(make_bundle):
         server.server_close()
     assert r.status_code == 200
     assert (r.json()["status"], r.json()["reason"]) == ("none", "deadline")
+
+
+def test_unit_chat_keeps_the_ollama_timing_split_for_the_stage_log():
+    reply = {
+        "message": {"content": "{}", "thinking": "abc"},
+        "load_duration": 2_000_000_000, "prompt_eval_duration": 300_000_000,
+        "eval_duration": 1_200_000_000, "prompt_eval_count": 900, "eval_count": 40,
+    }  # fmt: skip
+    llm = OllamaClient(
+        "m", transport=httpx.MockTransport(lambda _: httpx.Response(200, json=reply))
+    )
+    assert llm.split() == {}
+    llm.chat([])
+    assert llm.split() == {
+        "load": 2000,
+        "prompt": 300,
+        "decode": 1200,
+        "in": 900,
+        "out": 40,
+        "think": 3,
+    }

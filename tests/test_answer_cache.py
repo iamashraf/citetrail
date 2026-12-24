@@ -1,6 +1,7 @@
 """The answer cache, single-flight and the query-embedding LRU."""
 
 import json
+import re
 import threading
 import time
 
@@ -91,6 +92,15 @@ def test_int_a_repeat_is_answered_from_the_cache_and_is_identical(serve):
     first, second = post(url, ask(0)), post(url, ask(0, query="  late fee 0?"))
     assert first.status_code == 200 and first.json()["status"] == "found"
     assert second.json() == first.json() and model.requests == 1
+
+
+def test_int_a_cache_hit_is_logged_with_counters_and_no_question_text(serve, capsys):
+    _, _, url = serve(FakeModel(), cache_ttl_s=60)
+    post(url, ask(0))
+    post(url, ask(0))
+    err = capsys.readouterr().err
+    assert re.search(r"cache hit q=[0-9a-f]{12}/\d+ hits=1 misses=1", err)
+    assert "late fee 0" not in err
 
 
 def test_int_each_caller_still_gets_their_own_max_items_cut(serve):
