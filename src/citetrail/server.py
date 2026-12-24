@@ -176,6 +176,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle(self) -> None:
         self.received = start = time.monotonic()
+        self.note = ""  # extra words for this request's log line (no question text)
         # continue the host's trace and log its id (never the question)
         with telemetry.continued(
             self.headers.get("traceparent"), self.headers.get("tracestate")
@@ -186,7 +187,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:  # a bug must not drop the connection without a body
                 status = self._send(500, {"error": "internal"})
         ms = round((time.monotonic() - start) * 1000)
-        tail = f" trace={trace_id}" if trace_id else ""
+        tail = (f" trace={trace_id}" if trace_id else "") + self.note
         print(
             f"{self.command} {self.path.split('?')[0][:200]} {status} {ms}ms{tail}", file=sys.stderr
         )

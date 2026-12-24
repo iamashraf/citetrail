@@ -99,7 +99,7 @@ def test_int_a_cache_hit_is_logged_with_counters_and_no_question_text(serve, cap
     post(url, ask(0))
     post(url, ask(0))
     err = capsys.readouterr().err
-    assert re.search(r"cache hit q=[0-9a-f]{12}/\d+ hits=1 misses=1", err)
+    assert re.search(r"POST /v1/ground 200 \d+ms cache=hit hits=1 misses=1", err)
     assert "late fee 0" not in err
 
 
