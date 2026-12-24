@@ -28,7 +28,7 @@ A permanent fault (missing file, wrong mode, model not pulled) exits 0 and launc
 1. Cut a release: `git worktree add --detach ~/cite-live/citetrail/releases/<sha> <sha>`, then `uv sync --frozen` inside it.
 2. Point `current` at it: `ln -sfn ~/cite-live/citetrail/releases/<sha> ~/cite-live/citetrail/current`.
 3. Copy `deploy/launchd/run.sh` to `~/cite-live/citetrail/run.sh` (mode 700). Copy `config.yaml` there and set `bundle` to `/Users/<you>/citetrail-data/bundle`.
-4. Copy `deploy/launchd/com.cite.citetrail.plist` to `~/Library/LaunchAgents/`.
+4. Install the plist with your home directory filled in (launchd does not expand `$HOME`): `sed "s|__HOME__|$HOME|g" deploy/launchd/com.cite.citetrail.plist > ~/Library/LaunchAgents/com.cite.citetrail.plist`.
 5. Stop any citetrail already on 8720, then run `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.cite.citetrail.plist`.
 6. Check `restarts.log` for a `ready` line and `/v1/capabilities` for the expected `index_version`.
 

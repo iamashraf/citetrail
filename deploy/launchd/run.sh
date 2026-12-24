@@ -2,19 +2,19 @@
 # citetrail live wrapper. exit 0 = permanent fault (launchd stops), non-zero = transient (launchd retries).
 # Paths and port can be overridden through CITE_* for a scratch test. No secret value is printed.
 set -uo pipefail; umask 077
-BASE="${CITE_BASE:-/Users/<you>/cite-live/citetrail}"
+BASE="${CITE_BASE:-$HOME/cite-live/citetrail}"
 REL="$BASE/current"
 PORT="${CITE_PORT:-8720}"
-SYN=/Users/<you>/github_space/synapse
+SYN="${CITE_SYNAPSE_ROOT:-$HOME/github_space/synapse}"  # where the PKI and token files live
 PKI="${CITE_SERVER_PKI:-$SYN/.pki/live/ground-provider-server}"
 CLIENT_PKI="${CITE_CLIENT_PKI:-$SYN/.pki/live/knowledge-client}"
 TOK="${CITE_READ_TOKEN:-$SYN/.secrets/knowledge/ground_token}"
 WTOK="${CITE_WRITE_TOKEN:-$SYN/.secrets/knowledge/ground_write_token}"
 READ_SAN="${CITE_READ_SAN:-spiffe://synapse.internal/knowledge}"
 INGEST_SAN="${CITE_INGEST_SAN:-spiffe://synapse.internal/knowledge-ingest}"
-DATA="${CITE_DATA:-/Users/<you>/citetrail-data}"
+DATA="${CITE_DATA:-$HOME/citetrail-data}"
 CONFIG="${CITE_CONFIG:-$BASE/config.yaml}"
-LOGDIR="${CITE_LOGDIR:-/Users/<you>/Library/Logs/cite}"
+LOGDIR="${CITE_LOGDIR:-$HOME/Library/Logs/cite}"
 LOG="$LOGDIR/citetrail.log"
 RESTARTS="$LOGDIR/restarts.log"
 READY_SECONDS="${CITE_READY_SECONDS:-240}"

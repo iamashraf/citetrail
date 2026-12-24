@@ -26,7 +26,8 @@ from citetrail.backend import OKFBackend
 from citetrail.bundle import Bundle, build
 from citetrail.server import Handler, make_server
 
-SYNAPSE = Path(os.environ.get("SYNAPSE_GROUND_ROOT", "/Users/<you>/github_space/synapse-wt-ground"))
+_ROOT = os.environ.get("SYNAPSE_GROUND_ROOT")  # no default: the test needs a Synapse worktree
+SYNAPSE = Path(_ROOT or "SYNAPSE_GROUND_ROOT-is-not-set")  # a path that does not exist
 PYTHON = SYNAPSE / ".venv/bin/python"
 DRIVER = Path(__file__).with_name("driver.py")
 CORPUS = Path(__file__).parents[2] / "corpus/synapse-docs"
@@ -40,8 +41,8 @@ SCOPED_SCRIPT = {
 }
 
 pytestmark = pytest.mark.skipif(
-    not PYTHON.exists(),
-    reason=f"Synapse ground-provider worktree or its venv not found at {PYTHON}",
+    not _ROOT or not PYTHON.exists(),
+    reason="set SYNAPSE_GROUND_ROOT to a Synapse ground-provider worktree with a venv",
 )
 
 

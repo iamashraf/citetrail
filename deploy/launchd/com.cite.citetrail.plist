@@ -2,11 +2,11 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>com.cite.citetrail</string>
-  <key>ProgramArguments</key><array><string>/Users/<you>/cite-live/citetrail/run.sh</string></array>
+  <key>ProgramArguments</key><array><string>__HOME__/cite-live/citetrail/run.sh</string></array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
   <key>ThrottleInterval</key><integer>30</integer>
   <key>ExitTimeOut</key><integer>30</integer>
   <key>Umask</key><integer>63</integer>
-  <key>StandardErrorPath</key><string>/Users/<you>/Library/Logs/cite/citetrail.launchd.err</string>
+  <key>StandardErrorPath</key><string>__HOME__/Library/Logs/cite/citetrail.launchd.err</string>
 </dict></plist>
