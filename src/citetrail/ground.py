@@ -79,6 +79,7 @@ def ground(backend: BundleBackend, request: dict, rail=rails.check) -> dict:
         labels=frozenset(request["labels"]),
         as_of=date.fromisoformat(as_of) if as_of else None,
         include_superseded=request.get("include_superseded", False),
+        tags=frozenset(request.get("tags", ())),
         deadline_ms=request["deadline_ms"],
     )
     if result.declined:  # an unknown code is still a decline, never an outage

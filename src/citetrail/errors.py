@@ -7,7 +7,3 @@ UNAVAILABLE = {"error": "unavailable", "retry_after_ms": RETRY_MS}
 
 class Invalid(Exception):
     """The request breaks the contract."""
-
-
-class Unsupported(Invalid):
-    """A field that would narrow the result and that this provider does not support (422)."""

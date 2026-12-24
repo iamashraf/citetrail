@@ -129,7 +129,7 @@ def test_e2e_wrong_token_is_rejected_not_unavailable(ct):
 
 def test_e2e_citetrail_422_is_a_rejection(ct):
     with pytest.raises(ProviderRejected) as err:
-        client(ct).ground(PUBLIC_Q, ["public"], 10_000, tags=["nope"])  # none are declared
+        client(ct).ground(PUBLIC_Q, ["public"], 10_000, tags=[""])  # an empty tag is malformed
     assert err.value.status == 422
 
 

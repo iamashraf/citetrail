@@ -97,6 +97,7 @@ class OKFBackend:
         labels: frozenset[str] | None = None,
         as_of: date | None = None,
         include_superseded: bool = False,
+        tags: frozenset[str] = frozenset(),
         deadline_ms: int | None = None,
     ) -> Answer:
         with telemetry.span("knowledge.answer") as span:
@@ -110,6 +111,7 @@ class OKFBackend:
                     as_of,
                     include_superseded,
                     deadline_ms,
+                    tags,
                 )
                 result = self._run(query)
             self._record(result, None if labels is not None else tier, span)
@@ -134,6 +136,7 @@ class OKFBackend:
         labels: frozenset[str],
         as_of: date | None = None,
         include_superseded: bool = False,
+        tags: frozenset[str] = frozenset(),
         deadline_ms: int | None = None,
     ) -> Answer | Callable[[int], Answer] | None:
         """The same question as answer(), split: search, the query embedding and the file reads
@@ -144,9 +147,14 @@ class OKFBackend:
             return None
         if len(question) > MAX_QUESTION:
             return Answer("replaced", REFUSAL, failures=["input_too_long"])
-        query = self._query(question, labels, True, as_of, include_superseded, deadline_ms)
+        query = self._query(question, labels, True, as_of, include_superseded, deadline_ms, tags)
         pending = prepare_first(
-            Reader(self.bundle), self.retriever, self.k, query, self.scope_gate, self.span_judge
+            Reader(self.bundle, tags),
+            self.retriever,
+            self.k,
+            query,
+            self.scope_gate,
+            self.span_judge,
         )
         if isinstance(pending, Answer):
             return pending
@@ -167,15 +175,16 @@ class OKFBackend:
         as_of: date | None,
         include_superseded: bool,
         deadline_ms: int | None,
+        tags: frozenset[str] = frozenset(),
     ) -> Query:
         today = as_of or self.today or date.today()
         end = None if deadline_ms is None else time.monotonic() + deadline_ms / 1000
         # the host decided the edition need; no text rules
         years, past = (frozenset(), False) if host else period(question, today)
-        return Query(question, labels, past, years, as_of, include_superseded, end, today)
+        return Query(question, labels, past, years, as_of, include_superseded, end, today, tags)
 
     def _run(self, query: Query) -> Answer:
-        reader = Reader(self.bundle)
+        reader = Reader(self.bundle, query.tags)
         if self.mode == "retrieve_first":
             return retrieve_first(
                 reader, self.llm, self.retriever, self.k, query, self.scope_gate, self.span_judge

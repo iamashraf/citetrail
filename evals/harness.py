@@ -76,7 +76,7 @@ class NaiveBackend:
         self.bundle, self.delay = bundle, delay
 
     def answer(self, question, *, tier="unverified", labels=None, as_of=None,
-               include_superseded=False, deadline_ms=None) -> Answer:  # fmt: skip
+               include_superseded=False, tags=frozenset(), deadline_ms=None) -> Answer:  # fmt: skip
         time.sleep(self.delay)
         words = set(re.findall(r"\w+", question.lower()))
         docs = sorted(

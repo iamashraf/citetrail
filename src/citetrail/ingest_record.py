@@ -7,7 +7,7 @@ from datetime import UTC, date, datetime, timedelta
 
 from citetrail import bundle as okf
 from citetrail.bundle import InvalidDocument, check_document, check_id
-from citetrail.ground_request import MAX_LABELS
+from citetrail.ground_request import MAX_LABELS, MAX_TAG_CHARS, MAX_TAGS
 
 MAX_DOCUMENT_BYTES = 262_144
 MAX_DOCUMENTS = 1000
@@ -18,7 +18,7 @@ LABEL = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}"
 )  # one shape, so nothing hides by a stray space
 MAX_SUPERSEDES = 16
-MAX_TAGS, MAX_TAG_CHARS, MAX_TEXT_FIELD = 32, 64, 256
+MAX_TEXT_FIELD = 256
 BOM = chr(0xFEFF)
 HASHED = (
     "id", "text", "labels", "effective_date", "tags", "approved_by", "source", "supersedes",

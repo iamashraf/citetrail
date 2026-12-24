@@ -21,8 +21,9 @@ def visible(concept: Concept, labels: frozenset[str]) -> bool:
 
 
 class Reader:
-    def __init__(self, bundle: Bundle):
+    def __init__(self, bundle: Bundle, tags: frozenset[str] = frozenset()):
         self.bundle = bundle
+        self.tags = tags  # a topic filter, not access: it narrows what is listed and opened
 
     def listing(
         self, text: str, path: str, labels: frozenset[str], past: bool, as_of: date | None
@@ -91,11 +92,16 @@ class Reader:
             return False
         return past or bool(as_of and self.in_force(concept, as_of, labels))
 
-    @staticmethod
-    def listed(concept: Concept, labels: frozenset[str], as_of: date | None) -> bool:
-        """Open to this caller and, with as_of, already effective on that date."""
+    def listed(self, concept: Concept, labels: frozenset[str], as_of: date | None) -> bool:
+        """Open to this caller, on the requested topic and, with as_of, already effective then."""
         start = edition_date(concept)
-        return visible(concept, labels) and not (as_of and (start is None or start > as_of))
+        return (
+            visible(concept, labels)
+            and not (as_of and (start is None or start > as_of))
+            and (
+                not self.tags or not self.tags.isdisjoint(map(str, concept.meta.get("tags") or ()))
+            )
+        )
 
     def open(
         self,

@@ -61,6 +61,12 @@ uv run citetrail serve --source data/source --tls-ingest-san spiffe://example.or
 
 A `PUT` with `supersedes` and `keep_superseded: true` keeps the old editions as superseded. A default request never returns one. `include_superseded` or `as_of` opens it, gated by its own labels. `capabilities.supports.supersedes_mode` is `"retain"`. Rules E1 to E21 of the v0.4 amendment apply.
 
+## Tags
+
+- A `PUT` may carry `tags`: up to 32 strings of 1 to 64 characters, no whitespace or commas. Anything else is 422, field `tags`. Tags are a sorted set, hashed in `record_sha256` (empty or absent is left out), and returned by `GET` and the list. They live in the source front matter, so a restart keeps them.
+- `/v1/ground` `tags` is a topic filter, not access. A document matches when it has any one requested tag, and labels still apply. It narrows before search, also for superseded editions and `as_of`. An unknown tag gives `none`, not an error.
+- `capabilities.supports.tags` is `true` and `tags` lists the corpus tags, sorted, at most 256. A corpus with no tags builds the same files as before, so its `index_version` does not change.
+
 ## Purge (contract v0.4 rev 8)
 
 Withdraw stops serving. Purge destroys. Set `CITETRAIL_PURGE_TOKEN` (it needs a write token, and must differ from it and the read token) to turn on `POST /v1/documents/{id}/purge`. That token opens this route and `GET /v1/documents/{id}` only. The write token is refused on it. Over mutual TLS the caller must be in `--tls-ingest-san`.

@@ -36,6 +36,7 @@ class Query:
     include_superseded: bool
     end: float | None  # time.monotonic() deadline
     today: date
+    tags: frozenset[str] = frozenset()  # topic filter: one match is enough; empty narrows nothing
 
     @property
     def past_ok(self) -> bool:
