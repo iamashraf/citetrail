@@ -18,7 +18,7 @@ BODY = (
     "## Cash\n\n- Cash advance fee is 3%.\n- ATM fee is £2.\n\n"
     "## Abroad\n\n| Item | Fee |\n|---|---|\n| Abroad purchase | 2% |\n"
 )
-FEES = Path.home() / ".claude/superpowers-plans/cite-providers/evidence/citetrail-fee-passages"
+FEES = Path(__file__).parent / "data" / "fee-passages"
 
 
 def test_unit_whole_section_when_it_fits():
@@ -57,8 +57,7 @@ def test_unit_quote_found_nowhere_falls_back_to_the_opening_section():
 
 def test_unit_fee_fixtures_keep_the_figure_at_320_and_640_chars():
     files = sorted(FEES.glob("*.json"))
-    if not files:
-        pytest.skip("fee fixtures are not on this machine")
+    assert files
     for path in files:
         fx = json.loads(path.read_text())
         text = fx["evidence_text"]
@@ -70,18 +69,15 @@ def test_unit_fee_fixtures_keep_the_figure_at_320_and_640_chars():
 
 
 # synapse's acceptance set (Q-a008, Q-a025, Q-a125, Q-a129, arranged-overdraft): the figure must
-# survive a 1280-char budget in every seed document that holds it
-SEED = next(iter(sorted((Path.home() / "citetrail-data").glob("ingest-source.*"))), None)
+# survive a 1280-char budget in every corpus document that holds it
+SEED = Path(__file__).parent.parent / "corpus" / "synapse-docs"
 ACCEPT = ["30 days' notice", "10 minutes", "Call us on 020 7946 0100", "£50,000", "£1,200"]
 
 
 @pytest.mark.parametrize("figure", ACCEPT)
 def test_unit_acceptance_figures_survive_a_1280_char_budget(figure):
-    if SEED is None:
-        pytest.skip("seed corpus is not on this machine")
     hits = [p for p in sorted(SEED.glob("*.md")) if figure in normalise(p.read_text())]
-    if not hits:
-        pytest.skip(f"{figure!r} is not in this corpus")
+    assert hits, figure
     for path in hits:
         flat = normalise(path.read_text())
         sentence = next(s for s in flat.split(". ") if figure in s)
