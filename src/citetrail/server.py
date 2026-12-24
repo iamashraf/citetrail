@@ -22,7 +22,7 @@ from citetrail.admission import Admission
 from citetrail.answer_cache import AnswerCache, Flights
 from citetrail.bundle import Bundle
 from citetrail.capabilities import BundleBackend, capabilities, with_load
-from citetrail.errors import RETRY, UNAVAILABLE, Invalid, Unsupported
+from citetrail.errors import RETRY, UNAVAILABLE, Invalid
 from citetrail.ground_request import MAX_BODY_BYTES, validate
 from citetrail.ingest import Store
 from citetrail.readiness import ready
@@ -137,8 +137,6 @@ class Handler(BaseHTTPRequestHandler):
         try:
             request = validate(self._read_json())
         except Invalid as err:
-            if isinstance(err, Unsupported):
-                return self._send(422, {"error": "unsupported_field", "field": str(err)})
             status = {"content_type": 415, "too_large": 413}.get(str(err), 422)
             return self._send(status, {"error": "invalid", "field": str(err)})
         try:

@@ -55,12 +55,14 @@ class KnowledgeBackend(Protocol):
         labels: frozenset[str] | None = None,
         as_of: date | None = None,
         include_superseded: bool = False,
+        tags: frozenset[str] = frozenset(),
         deadline_ms: int | None = None,
     ) -> Answer:
         """Decline with reason "deadline" when deadline_ms is spent. Raise KnowledgeUnavailable
         when the backend cannot run.
 
         labels (the host's call) replaces tier and the question-text rules: the host also decides
-        as_of and include_superseded. Without labels, tier maps to labels and the rules apply.
+        as_of, include_superseded and tags (a topic filter: ANY one tag matches). Without labels,
+        tier maps to labels and the rules apply.
         """
         ...

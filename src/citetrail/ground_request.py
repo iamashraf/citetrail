@@ -4,12 +4,13 @@ import re
 import unicodedata
 from datetime import date
 
-from citetrail.errors import Invalid, Unsupported
+from citetrail.errors import Invalid
 
 MAX_QUERY_CHARS = 500
 MAX_BODY_BYTES = 16 * 1024
 MAX_DEADLINE_MS = 600_000  # a larger deadline (batch) is cut to this
 MAX_LABELS, MAX_LABEL_CHARS = 32, 64
+MAX_TAGS, MAX_TAG_CHARS = 32, 64  # the same bounds as a PUT's tags
 FIELDS = {
     "query", "labels", "deadline_ms", "as_of", "include_superseded", "max_items", "want_draft",
     "tags",
@@ -59,12 +60,15 @@ def validate(body: object) -> dict:
     if type(items) is not int or items < 1:  # a larger one is clamped in ground, not rejected
         raise Invalid("max_items")
     tags = body.get("tags", [])
-    if not isinstance(tags, list):
+    if (
+        not isinstance(tags, list)
+        or len(tags) > MAX_TAGS
+        or not all(isinstance(t, str) and 0 < len(t) <= MAX_TAG_CHARS for t in tags)
+    ):  # an unknown tag is a none, so only the shape is checked here
         raise Invalid("tags")
-    if tags:  # no tags are declared: ignoring them would widen the result
-        raise Unsupported("tags")
     return {
         **{k: v for k, v in body.items() if k in FIELDS},  # unknown fields are ignored
         "labels": sorted(set(labels)),
+        "tags": sorted(set(tags)),
         "deadline_ms": min(deadline, MAX_DEADLINE_MS),
     }

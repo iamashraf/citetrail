@@ -10,6 +10,7 @@ from citetrail.ingest import Store
 from citetrail.ingest_purge import MAX_TOMBSTONES
 from citetrail.llm import LLMClient
 
+MAX_CAPS_TAGS = 256  # the list is for discovery: the first 256 in sorted order
 CONTRACT = "0.4"  # additive since 0.2: a 0.2 or 0.3 host keeps working
 
 
@@ -41,7 +42,9 @@ def capabilities(
         "index_version": backend.bundle.index_version,
         "provenance": "quotable",
         "labels": sorted(set().union(*(concept_labels(c) for c in concepts))),
-        "tags": [],
+        "tags": sorted({str(t) for c in concepts for t in c.meta.get("tags") or ()})[
+            :MAX_CAPS_TAGS
+        ],
         "limits": {
             "max_query_chars": MAX_QUERY_CHARS,
             "max_items": MAX_ITEMS,
@@ -51,7 +54,7 @@ def capabilities(
             "max_concurrency": max_concurrency,
         },
         "supports": {
-            "draft": False, "as_of": True, "include_superseded": True, "tags": False,
+            "draft": False, "as_of": True, "include_superseded": True, "tags": True,
         },
         "p95_ms": None,  # not measured yet
     }  # fmt: skip

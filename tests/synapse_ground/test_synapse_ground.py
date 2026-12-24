@@ -418,10 +418,10 @@ def test_case_j_other_labels_or_agent_miss(up):
     )  # agent label
 
 
-def test_case_j_tags_citetrail_does_not_declare_are_not_sent_so_they_do_not_miss(up):
+def test_case_j_tags_citetrail_declares_are_sent_and_make_their_own_cache_entry(up):
     assert up.ask(PUBLIC_Q)["json"]["status"] == "ok" and up.hits == 1
-    assert up.ask(PUBLIC_Q, tags=["fees"])["json"]["status"] == "ok" and up.hits == 1
-    assert all("tags" not in s for s in up.ct.seen)
+    assert up.ask(PUBLIC_Q, tags=["fees"])["json"]["status"] == "ok" and up.hits == 2
+    assert [s.get("tags") for s in up.ct.seen] == [None, ["fees"]]
 
 
 def test_case_j_a_different_top_k_misses(rig):

@@ -10,7 +10,7 @@ from citetrail.backend import OKFBackend
 from citetrail.bundle import Bundle
 from citetrail.ground_request import MAX_DEADLINE_MS
 from citetrail.llm import OllamaClient
-from citetrail.server import MAX_BODY_BYTES, Invalid, Unsupported, make_server, validate
+from citetrail.server import MAX_BODY_BYTES, Invalid, make_server, validate
 from conftest import opened, said
 
 TOKEN = "s3cret-token"
@@ -113,7 +113,8 @@ def test_unit_validate_accepts_every_optional_field():
         ({**GOOD, "max_items": 0}, "max_items"), ({**GOOD, "max_items": -1}, "max_items"),
         ({**GOOD, "max_items": "2"}, "max_items"), ({**GOOD, "max_items": True}, "max_items"),
         ({**GOOD, "max_items": 1.0}, "max_items"),
-        ({**GOOD, "tags": ["x"]}, "tags"), ({**GOOD, "tags": "x"}, "tags"),
+        ({**GOOD, "tags": "x"}, "tags"), ({**GOOD, "tags": ["x", 1]}, "tags"),
+        ({**GOOD, "tags": [""]}, "tags"), ({**GOOD, "tags": ["t"] * 33}, "tags"),
     ],
 )  # fmt: skip
 def test_unit_validate_rejects(body, field):
@@ -206,9 +207,9 @@ def test_int_capabilities(serve):
     _, _, url = serve(cap=3)
     caps = get(url, "/v1/capabilities").json()
     assert caps["contract"] == "0.4" and caps["provenance"] == "quotable"
-    assert caps["labels"] == ["Public", "public", "verified"] and caps["tags"] == []
+    assert caps["labels"] == ["Public", "public", "verified"] and isinstance(caps["tags"], list)
     assert caps["supports"] == {
-        "draft": False, "as_of": True, "include_superseded": True, "tags": False,
+        "draft": False, "as_of": True, "include_superseded": True, "tags": True,
     }  # fmt: skip
     assert caps["p95_ms"] is None
     limits = caps["limits"]
@@ -638,14 +639,9 @@ def test_unit_s2_a_larger_max_items_is_accepted_not_rejected():
             validate({**GOOD, "max_items": bad})
 
 
-def test_unit_unsupported_field_is_its_own_error_and_still_an_invalid():
-    with pytest.raises(Unsupported) as err:
-        validate({**GOOD, "tags": ["loans"]})
-    assert str(err.value) == "tags" and isinstance(err.value, Invalid)
-    with pytest.raises(Invalid) as err:
-        validate({**GOOD, "tags": "loans"})  # not a list: malformed, not unsupported
-    assert not isinstance(err.value, Unsupported)
-    assert validate({**GOOD, "tags": []})["tags"] == []  # empty narrows nothing
+def test_unit_tags_are_a_sorted_set_and_empty_narrows_nothing():
+    assert validate({**GOOD, "tags": ["b", "a", "b"]})["tags"] == ["a", "b"]
+    assert validate({**GOOD, "tags": []})["tags"] == []
 
 
 def test_int_b1_unknown_fields_are_ignored_over_http(serve):
@@ -654,12 +650,9 @@ def test_int_b1_unknown_fields_are_ignored_over_http(serve):
     assert r.status_code == 200 and r.json()["status"] == "found"
 
 
-def test_int_unsupported_field_is_422_unsupported_field(serve):
+def test_int_tags_are_supported_and_a_bad_one_is_invalid(serve):
     _, _, url = serve()
-    r = post(url, {**GOOD, "tags": ["loans"]})
-    assert r.status_code == 422
-    assert r.json() == {"error": "unsupported_field", "field": "tags"}
-    assert get(url, "/v1/capabilities").json()["supports"]["tags"] is False
+    assert get(url, "/v1/capabilities").json()["supports"]["tags"] is True
     assert post(url, {**GOOD, "tags": "loans"}).json() == {"error": "invalid", "field": "tags"}
 
 
