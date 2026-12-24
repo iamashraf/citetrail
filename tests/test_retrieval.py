@@ -88,6 +88,21 @@ def test_unit_a_rare_word_match_is_found_when_the_embeddings_rank_it_low():
     assert [c.path for c in r.search([FEE, HOURS, blank, rare], "zxqvrare", 1)] == ["docs/rare.md"]
 
 
+def test_unit_a_rare_word_is_found_after_a_write_once_the_new_index_is_ready():
+    """A write makes a new Retriever (for_bundle). Once its dense index is ready the new document
+    must still be found by its rare word, not only through the BM25 fallback while it builds."""
+    blank = Concept("docs/blank.md", {"title": "Blank"}, "# Blank\n\nNothing here.\n")
+    rare = Concept(
+        "docs/rare.md", {"title": "Probe note"},
+        "# Probe note\n\nThe fee card fee hours zxqvrare rule applies.\n",
+    )  # fmt: skip
+    first = retriever(FEE, HOURS, blank, fake=Fake())
+    after = first.for_bundle(bundle_of(FEE, HOURS, blank, rare, version="v2"))
+    assert after.ready.wait(5) and not after.degraded()
+    pool = [FEE, HOURS, blank, rare]
+    assert [c.path for c in after.search(pool, "zxqvrare", 1)] == ["docs/rare.md"]
+
+
 # --- unit: embeddings -------------------------------------------------------------------
 
 
