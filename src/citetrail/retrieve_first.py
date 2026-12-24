@@ -5,6 +5,7 @@ import os
 import sys
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from citetrail import grounding, latency, scope_gate, span_judge, telemetry
 from citetrail.bundle import Concept
@@ -136,7 +137,9 @@ def _log_stages(
     for a named debug window: callers may put personal data in it."""
     digest = hashlib.sha256(q.question.encode()).hexdigest()[:12]
     times = f"retrieve={retrieve_ms}ms queue={queue_ms}ms model={model_ms}ms verify={verify_ms}ms"
-    line = f"stages q={digest}/{len(q.question)} {times} docs={','.join(docs or [])}"
+    stamp = datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    line = f"stages ts={stamp} trace={latency.TRACE.get()} q={digest}/{len(q.question)} {times}"
+    line += f" docs={','.join(docs or [])}"
     if split:  # Ollama's own account of the model step
         line += (
             f" ollama load={split['load']}ms prompt={split['prompt']}ms/{split['in']}tok"

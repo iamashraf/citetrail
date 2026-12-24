@@ -112,7 +112,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.srv.window.shed()
         body = json.dumps(payload).encode()
         self.send_response(status)
-        for key, value in {"Content-Type": "application/json", **(headers or {})}.items():
+        echo = {"X-Trace-Id": self.trace_id} if getattr(self, "trace_id", None) else {}
+        for key, value in {"Content-Type": "application/json", **echo, **(headers or {})}.items():
             self.send_header(key, value)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -205,11 +206,13 @@ class Handler(BaseHTTPRequestHandler):
         self.note = ""  # extra words for this request's log line (no question text)
         self.stages, self.kind, self.in_ground, self.timings = {}, None, False, False
         latency.STAGES.set(self.stages)  # the stage log lines fill it, in a slot worker too
+        latency.TRACE.set("-")
         # continue the host's trace and log its id (never the question)
         with telemetry.continued(
             self.headers.get("traceparent"), self.headers.get("tracestate")
         ) as trace_id:
             self.trace_id = trace_id
+            latency.TRACE.set(trace_id or "-")  # a slot worker copies it, the stages line reads it
             try:
                 status = self._route()
             except Exception:  # a bug must not drop the connection without a body

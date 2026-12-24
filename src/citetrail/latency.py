@@ -16,6 +16,8 @@ WINDOW_N = 200  # ... or the last 200 calls of a path, whichever holds fewer
 MIN_SAMPLES = 20
 PATHS = ("found", "none", "cache_hit")
 STAGES: contextvars.ContextVar[dict | None] = contextvars.ContextVar("stages", default=None)
+# id of the host's trace; "-" when the request had none
+TRACE: contextvars.ContextVar[str] = contextvars.ContextVar("trace", default="-")
 
 
 def record_stages(**ms: int) -> None:

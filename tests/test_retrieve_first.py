@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from citetrail import latency
 from citetrail.backend import OKFBackend, load_backend, load_config
 from citetrail.bundle import Bundle, Concept
 from citetrail.contract import KnowledgeUnavailable
@@ -127,10 +128,21 @@ def test_unit_each_answer_logs_where_its_time_went_without_question_text(make_bu
     ask(make_bundle, Scripted(quote("The late payment fee is £12.", CARDS)))
     err = capsys.readouterr().err
     assert re.search(
-        r"stages q=[0-9a-f]{12}/\d+ retrieve=\d+ms queue=\d+ms model=\d+ms verify=\d+ms", err
+        r"stages ts=\S+Z trace=- q=[0-9a-f]{12}/\d+ retrieve=\d+ms queue=\d+ms"
+        r" model=\d+ms verify=\d+ms",
+        err,
     )
     assert "docs=fees-cards" in err
     assert "late payment" not in err
+
+
+def test_unit_the_stages_line_carries_the_trace_id_of_the_request(make_bundle, capsys):
+    token = latency.TRACE.set("0af7651916cd43dd8448eb211c80319c")
+    try:
+        ask(make_bundle, Scripted(quote("The late payment fee is £12.", CARDS)))
+    finally:
+        latency.TRACE.reset(token)
+    assert " trace=0af7651916cd43dd8448eb211c80319c q=" in capsys.readouterr().err
 
 
 def test_unit_the_question_text_is_logged_only_with_the_debug_flag(

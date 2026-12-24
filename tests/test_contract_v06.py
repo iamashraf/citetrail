@@ -84,6 +84,20 @@ def test_unit_timings_must_be_a_boolean():
         validate(body(6, timings="yes"))
 
 
+# --- trace id --------------------------------------------------------------------------------
+
+
+def test_int_the_trace_id_of_a_request_comes_back_in_a_header(serve):
+    _, _, url = serve(FakeModel(), cache_ttl_s=60)
+    trace = "0af7651916cd43dd8448eb211c80319c"
+    with_header = httpx.post(
+        url + "/v1/ground", json=body(9), trust_env=False, timeout=10,
+        headers={**AUTH, "traceparent": f"00-{trace}-b7ad6b7169203331-01"},
+    )  # fmt: skip
+    assert with_header.headers["X-Trace-Id"] == trace
+    assert "X-Trace-Id" not in post(url, body(10)).headers
+
+
 # --- shed count ----------------------------------------------------------------------------
 
 
