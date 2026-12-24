@@ -1,5 +1,7 @@
 """Retrieve-first: search, then ONE model call that quotes shown text word for word or declines."""
 
+import sys
+import time
 from dataclasses import dataclass
 
 from citetrail import grounding, scope_gate, span_judge, telemetry
@@ -23,9 +25,12 @@ class Pending:
     trace: list[str]
     gate: bool = False  # config scope_gate: one short call on the question first
     judge: bool = False  # config span_judge: one short call on an accepted answer
+    retrieve_ms: int = 0  # search and file reads, for the stage log
+    ready_at: float = 0.0  # when prepare ended: the wait for a model slot starts here
 
     def run(self, llm: LLMClient, end: float | None) -> Answer:
         """end is the latest deadline of the callers waiting (time.monotonic())."""
+        queue_ms = round((time.monotonic() - self.ready_at) * 1000)
         added = 0  # ms the optional side calls cost this request
         if self.gate:
             label, ms = scope_gate.classify(llm, self.q.question, end)
@@ -37,11 +42,18 @@ class Pending:
         left = time_left(end)
         if left and left["timeout"] <= 0:  # the queue ate the time: the model is never asked
             return declined("deadline", self.trace)
+        model_start = time.monotonic()
         with telemetry.span("chat"):
             raw = chat(llm, self.messages, end, temperature=0, num_predict=MAX_QUOTE_TOKENS, **left)
+        model_ms = round((time.monotonic() - model_start) * 1000)
         if raw is None:
+            _log_stages(self.retrieve_ms, queue_ms, model_ms)
             return declined("deadline", self.trace)
+        check_start = time.monotonic()
         answer = _check(self.reader, self.q, raw, self.read, self.trace)
+        _log_stages(
+            self.retrieve_ms, queue_ms, model_ms, round((time.monotonic() - check_start) * 1000)
+        )
         if self.judge and answer.status == "cited":
             answer, ms = self._judged(llm, answer, end)
             added += ms
@@ -84,12 +96,16 @@ def prepare(
     past = q.past_ok
     read: dict[str, Concept] = {}
     trace: list[str] = []
+    started = time.monotonic()
     shown = _shown(reader, retriever, k, q, past, read, trace)
+    retrieve_ms = round((time.monotonic() - started) * 1000)
     telemetry.record({"citetrail.offered": list(read)})
     if not shown:
+        _log_stages(retrieve_ms)
         return declined("model_declined", trace)
     left = time_left(q.end)
     if left and left["timeout"] <= 0:
+        _log_stages(retrieve_ms)
         return declined("deadline", trace)
     messages = [
         {"role": "system", "content": RETRIEVE_SYSTEM},
@@ -98,7 +114,13 @@ def prepare(
             "content": f"Today is {q.today}.\nQuestion: {q.question}\n\n" + "\n\n".join(shown),
         },
     ]
-    return Pending(reader, q, messages, read, trace, gate, judge)
+    return Pending(reader, q, messages, read, trace, gate, judge, retrieve_ms, time.monotonic())
+
+
+def _log_stages(retrieve_ms: int, queue_ms: int = 0, model_ms: int = 0, verify_ms: int = 0) -> None:
+    """One log line per answered question: where its time went. No question or answer text."""
+    times = f"retrieve={retrieve_ms}ms queue={queue_ms}ms model={model_ms}ms verify={verify_ms}ms"
+    print(f"stages {times}", file=sys.stderr)
 
 
 def _shown(

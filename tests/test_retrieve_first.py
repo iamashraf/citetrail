@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -120,6 +121,13 @@ def test_unit_prompt_tells_the_model_to_decline_own_account_and_other_bank_quest
     ask(make_bundle, llm, question="what is my late payment fee balance")
     system = " ".join(llm.shown)
     assert "customer's own account" in system and "another bank" in system
+
+
+def test_unit_each_answer_logs_where_its_time_went_without_question_text(make_bundle, capsys):
+    ask(make_bundle, Scripted(quote("The late payment fee is £12.", CARDS)))
+    err = capsys.readouterr().err
+    assert re.search(r"stages retrieve=\d+ms queue=\d+ms model=\d+ms verify=\d+ms", err)
+    assert "late payment" not in err
 
 
 def test_unit_decline_is_final_after_one_call(make_bundle):
