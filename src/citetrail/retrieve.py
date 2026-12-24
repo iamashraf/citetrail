@@ -1,7 +1,7 @@
 """Which concepts, and which parts of them, the retrieve_first model sees.
 
-Search ranks by meaning (embeddings) and falls back to words (BM25) when the embedding backend
-is down or still building its index. A bad embedding backend costs recall, never an answer.
+Search fuses meaning (embeddings) with words (BM25), and uses words alone when the embedding
+backend is down or still building its index. A bad embedding backend costs recall, never an answer.
 """
 
 import contextlib
@@ -37,6 +37,20 @@ def excerpt(body: str, query: str, keep: int = 4) -> str:
     ranked = sorted(range(1, len(parts)), key=lambda i: -len(wanted & set(tokens(parts[i]))))
     chosen = sorted({0, *ranked[:keep]})  # sections sharing no word fill the rest in order
     return "".join(parts[i] for i in chosen)
+
+
+RRF_K = 60  # the usual reciprocal-rank-fusion constant
+
+
+def _fuse(*rankings: dict[str, float]) -> dict[str, float]:
+    """Reciprocal rank fusion: a path scores 1/(RRF_K + rank) in each ranking that holds it.
+    A word match the embeddings rank low (a rare id or name) still reaches the top k. With no
+    word match the order is the embeddings' own."""
+    fused: dict[str, float] = {}
+    for scores in rankings:
+        for rank, path in enumerate(sorted(scores, key=lambda p: (-scores[p], p))):
+            fused[path] = fused.get(path, 0.0) + 1 / (RRF_K + rank + 1)
+    return fused
 
 
 class _Shared:
@@ -153,9 +167,9 @@ class Retriever:
     ) -> list[Concept]:
         """The k best concepts of pool. BM25 returns nothing when no word is shared."""
         by_path = {c.path: c for c in pool}
-        scores = self._dense_scores(query, set(by_path), timeout)
-        telemetry.record({"citetrail.search": "bm25" if scores is None else "dense"})
-        if scores is None:
-            scores = {p: s for p, s in self._bm25.rank(query).items() if p in by_path}
+        dense = self._dense_scores(query, set(by_path), timeout)
+        telemetry.record({"citetrail.search": "bm25" if dense is None else "dense"})
+        words = {p: s for p, s in self._bm25.rank(query).items() if p in by_path}
+        scores = words if dense is None else _fuse(dense, words)
         best = sorted(scores, key=lambda p: (-scores[p], p))[:k]
         return [by_path[p] for p in best]
