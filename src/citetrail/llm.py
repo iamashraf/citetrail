@@ -180,6 +180,7 @@ class OllamaClient:
         timeout: float | None = None,
         **opts: Any,
     ) -> str:
+        self._last.split = {}  # a cancelled or failed call must not show the previous call's split
         body = self._body(messages, opts)
         if tools:
             body["tools"] = tools

@@ -1,6 +1,7 @@
 import json
 
 import httpx
+import pytest
 
 from citetrail.llm import OllamaClient
 from citetrail.prompts import TOOLS
@@ -101,3 +102,16 @@ def test_unit_chat_keeps_the_ollama_timing_split_for_the_stage_log():
         "out": 40,
         "think": 3,
     }
+
+
+def test_unit_a_failed_chat_does_not_keep_the_previous_calls_split():
+    replies = [
+        httpx.Response(200, json={"message": {"content": "{}"}, "eval_count": 7}),
+        httpx.Response(500),
+    ]
+    llm = OllamaClient("m", transport=httpx.MockTransport(lambda _: replies.pop(0)))
+    llm.chat([])
+    assert llm.split()["out"] == 7
+    with pytest.raises(httpx.HTTPStatusError):
+        llm.chat([])
+    assert llm.split() == {}
