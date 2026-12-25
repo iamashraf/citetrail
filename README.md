@@ -2,8 +2,9 @@
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 ![Python](https://img.shields.io/badge/python-3.14%2B-blue)
-![Contract](https://img.shields.io/badge/contract-0.4-informational)
-Tests: 1419 passed, 23 skipped, no GPU needed.
+![Contract](https://img.shields.io/badge/contract-0.6-informational)
+
+Tests: 1752 passed, 23 skipped (`uv run pytest -q --ignore=tests/adapters`), no GPU needed.
 
 citetrail answers a question using only a set of approved documents. It returns the document text as evidence, and it only does so when the model's quote is found word for word in that document. When the documents do not say, it returns `none` and does not guess.
 
@@ -69,7 +70,7 @@ A miss is `{"status": "none", "evidence": [], "reason": "not_in_corpus", ...}`. 
 
 **Labels control who sees what.** A document is visible only if the request holds all of its labels. A document with no label is visible to nobody.
 
-- Contract: [`tests/contract-v0.3.openapi.yaml`](tests/contract-v0.3.openapi.yaml) plus the v0.4 amendment. `GET /v1/capabilities` reports `contract: "0.4"`. Host client: `hostkit/client.py`.
+- Contract: [`tests/contract-v0.3.openapi.yaml`](tests/contract-v0.3.openapi.yaml) plus the amendments up to v0.6. `GET /v1/capabilities` reports `contract: "0.6"`. Host client: `hostkit/client.py`.
 - Conformance cases: [`tests/conformance/CASES.md`](tests/conformance/CASES.md). Cross-provider conformance checks live in the sibling repo [iamashraf/citelab](https://github.com/iamashraf/citelab).
 - Run the provider (TLS flags, ingest, `curl` over mutual TLS): [docs/operations.md](docs/operations.md).
 
